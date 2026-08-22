@@ -1,6 +1,7 @@
 #include "app/app.h"
 #include "ui/ui.h"
 #include "rlImGui.h"
+#include "raymath.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -8,11 +9,16 @@
 
 void app_init(AppState *app)
 {
+    part_defs_init();
+
     scene_init(&app->scene);
+    undo_init(&app->undo);
+    undo_reset(&app->undo, &app->scene);
+    gizmo_init(&app->gizmo);
     viewcam_init(&app->cam);
     renderer_init(&app->renderer);
 
-    app->view_mode        = (app->settings.view_mode == 1) ? VIEW_2D : VIEW_3D;
+    app->view_mode          = (app->settings.view_mode == 1) ? VIEW_2D : VIEW_3D;
     app->renderer.show_grid = app->settings.show_grid;
     app->renderer.show_axes = app->settings.show_axes;
 
@@ -23,6 +29,9 @@ void app_init(AppState *app)
 
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
+    app->drag_def         = -1;
+    app->ghost_active     = false;
+    app->snap_valid       = false;
     app->show_about       = false;
     app->should_quit      = false;
     app->status_msg[0]    = '\0';
@@ -44,6 +53,7 @@ void app_shutdown(AppState *app)
     settings_save(&app->settings);
 
     renderer_shutdown(&app->renderer);
+    undo_free(&app->undo);
 }
 
 /* ------------------------------------------------------------- transport */
@@ -60,11 +70,74 @@ void app_sim_reset(AppState *app)
     app_status(app, "Simulation reset");
 }
 
+/* --------------------------------------------------------------- editing */
+
+void app_commit(AppState *app, const char *label)
+{
+    undo_commit(&app->undo, &app->scene, label);
+    app->scene.dirty = true;
+}
+
+void app_new_project(AppState *app)
+{
+    scene_clear(&app->scene);
+    undo_reset(&app->undo, &app->scene);
+    app_sim_reset(app);
+    app_status(app, "New project");
+}
+
+void app_place_part(AppState *app, int def_index, Vector3 pos)
+{
+    int idx = scene_add(&app->scene, def_index, pos);
+    if (idx < 0) { app_status(app, "Scene is full (%d parts)", SCENE_MAX_PARTS); return; }
+    scene_select_only(&app->scene, idx);
+    app_commit(app, "Place part");
+    app_status(app, "Placed %s", app->scene.parts[idx].name);
+}
+
+void app_delete_selection(AppState *app)
+{
+    int n = scene_selection_count(&app->scene);
+    if (n == 0) return;
+    scene_remove_selected(&app->scene);
+    app_commit(app, "Delete");
+    app_status(app, "Deleted %d part%s", n, n == 1 ? "" : "s");
+}
+
+void app_duplicate_selection(AppState *app)
+{
+    int n = scene_selection_count(&app->scene);
+    if (n == 0) return;
+    scene_duplicate_selected(&app->scene);
+    app_commit(app, "Duplicate");
+    app_status(app, "Duplicated %d part%s", n, n == 1 ? "" : "s");
+}
+
+void app_undo(AppState *app)
+{
+    if (undo_undo(&app->undo, &app->scene)) app_status(app, "Undo");
+    else                                    app_status(app, "Nothing to undo");
+}
+
+void app_redo(AppState *app)
+{
+    if (undo_redo(&app->undo, &app->scene)) app_status(app, "Redo");
+    else                                    app_status(app, "Nothing to redo");
+}
+
 void app_set_view_mode(AppState *app, ViewMode mode)
 {
     if (app->view_mode == mode) return;
     viewcam_sync_zoom(&app->cam, app->view_mode, mode);
     app->view_mode = mode;
+}
+
+void app_frame_selection(AppState *app)
+{
+    if (scene_selection_count(&app->scene) > 0)
+        viewcam_frame(&app->cam, scene_selection_bounds(&app->scene));
+    else
+        viewcam_frame(&app->cam, scene_bounds(&app->scene));
 }
 
 void app_status(AppState *app, const char *fmt, ...)
@@ -74,6 +147,24 @@ void app_status(AppState *app, const char *fmt, ...)
     vsnprintf(app->status_msg, sizeof(app->status_msg), fmt, ap);
     va_end(ap);
     app->status_msg_time = GetTime();
+}
+
+Ray app_viewport_ray(const AppState *app, Vector2 mouse)
+{
+    Camera3D cam = viewcam_camera(&app->cam, app->view_mode);
+    Vector2 local = { mouse.x - app->viewport.x, mouse.y - app->viewport.y };
+    return GetScreenToWorldRayEx(local, cam, (int)app->viewport.width, (int)app->viewport.height);
+}
+
+/* Where the mouse ray meets the floor, which is where a dropped part lands. */
+static bool ground_point(const AppState *app, Vector2 mouse, Vector3 *out)
+{
+    Ray r = app_viewport_ray(app, mouse);
+    if (fabsf(r.direction.y) < 1e-5f) return false;
+    float t = -r.position.y / r.direction.y;
+    if (t < 0.0f) return false;
+    *out = Vector3Add(r.position, Vector3Scale(r.direction, t));
+    return true;
 }
 
 /* ------------------------------------------------------------- shortcuts */
@@ -87,21 +178,129 @@ static void handle_shortcuts(AppState *app)
 #else
     bool mod = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
 #endif
+    bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
 
     if (IsKeyPressed(KEY_SPACE)) {
         if (app->sim_state == SIM_RUNNING) app_sim_pause(app);
         else                               app_sim_run(app);
     }
-    if (IsKeyPressed(KEY_PERIOD))                 app_sim_step(app);
-    if (mod && IsKeyPressed(KEY_R))               app_sim_reset(app);
-    if (mod && IsKeyPressed(KEY_Q))               app->should_quit = true;
-    if (mod && IsKeyPressed(KEY_N)) { scene_clear(&app->scene); app_sim_reset(app); app_status(app, "New project"); }
+    if (IsKeyPressed(KEY_PERIOD))   app_sim_step(app);
+    if (mod && IsKeyPressed(KEY_R)) app_sim_reset(app);
+    if (mod && IsKeyPressed(KEY_Q)) app->should_quit = true;
+    if (mod && IsKeyPressed(KEY_N)) app_new_project(app);
+
+    if (mod && IsKeyPressed(KEY_Z)) { if (shift) app_redo(app); else app_undo(app); }
+    if (mod && IsKeyPressed(KEY_D)) app_duplicate_selection(app);
+    if (mod && IsKeyPressed(KEY_A)) scene_select_all(&app->scene);
+
+    if (IsKeyPressed(KEY_DELETE) || IsKeyPressed(KEY_BACKSPACE)) app_delete_selection(app);
+    if (IsKeyPressed(KEY_ESCAPE)) scene_select_none(&app->scene);
+
+    if (IsKeyPressed(KEY_W)) app->gizmo.mode = GIZMO_TRANSLATE;
+    if (IsKeyPressed(KEY_E)) app->gizmo.mode = GIZMO_ROTATE;
 
     if (IsKeyPressed(KEY_TAB))  app_set_view_mode(app, app->view_mode == VIEW_3D ? VIEW_2D : VIEW_3D);
     if (IsKeyPressed(KEY_G))    app->renderer.show_grid = !app->renderer.show_grid;
-    if (IsKeyPressed(KEY_F))    viewcam_frame(&app->cam, scene_bounds(&app->scene));
+    if (IsKeyPressed(KEY_M))    app->renderer.show_mounts = !app->renderer.show_mounts;
+    if (IsKeyPressed(KEY_F))    app_frame_selection(app);
     if (IsKeyPressed(KEY_HOME)) viewcam_reset(&app->cam);
     if (IsKeyPressed(KEY_F1))   app->settings.panel_help = !app->settings.panel_help;
+}
+
+/* ------------------------------------------------------- viewport input */
+
+static void update_library_drag(AppState *app)
+{
+    app->ghost_active = false;
+    app->snap_valid   = false;
+    if (app->drag_def < 0) return;
+
+    Vector2 mouse = GetMousePosition();
+    Vector3 ground;
+    bool over = app->viewport_hovered ||
+                (mouse.x >= app->viewport.x && mouse.x < app->viewport.x + app->viewport.width &&
+                 mouse.y >= app->viewport.y && mouse.y < app->viewport.y + app->viewport.height);
+
+    if (over && ground_point(app, mouse, &ground)) {
+        part_inst_init(&app->ghost, app->drag_def);
+        /* Sit the part on the floor rather than half buried in it. */
+        BoundingBox bb = part_inst_bounds(&app->ghost);
+        app->ghost.pos = (Vector3){ ground.x, ground.y - bb.min.y, ground.z };
+
+        app->snap = scene_find_snap(&app->scene, &app->ghost, -1, SNAP_RADIUS);
+        if (app->snap.found) {
+            app->ghost.pos = Vector3Add(app->ghost.pos, app->snap.offset);
+            app->snap_valid = true;
+        }
+        app->ghost_active = true;
+    }
+
+    /* Released: drop it, or throw it away if the pointer left the viewport. */
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        if (app->ghost_active) {
+            int idx = scene_add_instance(&app->scene, &app->ghost);
+            if (idx >= 0) {
+                if (app->snap_valid) scene_link(&app->scene, idx, &app->snap);
+                scene_select_only(&app->scene, idx);
+                app_commit(app, "Place part");
+                if (app->snap_valid)
+                    app_status(app, "Snapped %s to %s", app->scene.parts[idx].name,
+                               mount_type_name(app->snap.type));
+                else
+                    app_status(app, "Placed %s", app->scene.parts[idx].name);
+            } else {
+                app_status(app, "Scene is full (%d parts)", SCENE_MAX_PARTS);
+            }
+        }
+        app->drag_def = -1;
+        app->ghost_active = false;
+        app->snap_valid = false;
+    }
+}
+
+static void update_viewport_interaction(AppState *app)
+{
+    Camera3D cam = viewcam_camera(&app->cam, app->view_mode);
+    Vector2 mouse = GetMousePosition();
+
+    bool committed = false;
+    bool gizmo_owns = gizmo_update(&app->gizmo, &app->scene, cam, app->viewport, mouse,
+                                   app->viewport_hovered, &committed);
+
+    /* While a single part is being slid around, let it grab a mount point. */
+    app->snap_valid = false;
+    if (app->gizmo.dragging && app->gizmo.mode == GIZMO_TRANSLATE &&
+        scene_selection_count(&app->scene) == 1 && app->scene.active >= 0) {
+        int a = app->scene.active;
+        /* Ignore the part's own parent while dragging, otherwise it can
+         * never be pulled off what it is already attached to. */
+        scene_unlink(&app->scene, a);
+        SnapResult sr = scene_find_snap(&app->scene, &app->scene.parts[a], a, SNAP_RADIUS);
+        if (sr.found) {
+            app->scene.parts[a].pos = Vector3Add(app->scene.parts[a].pos, sr.offset);
+            scene_link(&app->scene, a, &sr);
+            app->snap = sr;
+            app->snap_valid = true;
+        }
+    }
+
+    if (committed) app_commit(app, app->gizmo.mode == GIZMO_ROTATE ? "Rotate" : "Move");
+
+    if (gizmo_owns) return;
+
+    /* Plain left click selects. */
+    if (app->viewport_hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+        !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) {
+        Ray ray = app_viewport_ray(app, mouse);
+        int hit = scene_pick(&app->scene, ray);
+        bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        if (hit >= 0) {
+            if (shift) scene_select_toggle(&app->scene, hit);
+            else       scene_select_only(&app->scene, hit);
+        } else if (!shift) {
+            scene_select_none(&app->scene);
+        }
+    }
 }
 
 /* ----------------------------------------------------------------- frame */
@@ -112,9 +311,20 @@ void app_frame(AppState *app)
     rlImGuiBegin();
     ui_draw(app);
 
-    /* 2. Input that the UI did not swallow. */
+    /* 2. Input the UI did not swallow. */
     handle_shortcuts(app);
-    viewcam_update(&app->cam, app->view_mode, app->viewport_hovered, app->viewport);
+
+    if (app->drag_def >= 0) {
+        update_library_drag(app);
+    } else {
+        update_viewport_interaction(app);
+    }
+
+    /* Joints hold the assembly together as parameters change. */
+    scene_resolve_links(&app->scene);
+
+    bool camera_free = !app->gizmo.dragging && app->drag_def < 0;
+    viewcam_update(&app->cam, app->view_mode, app->viewport_hovered && camera_free, app->viewport);
 
     /* 3. Advance simulated time. */
     if (app->sim_state == SIM_RUNNING) {
@@ -132,7 +342,16 @@ void app_frame(AppState *app)
     renderer_resize(&app->renderer,
                     (int)(app->viewport.width  * dpi.x + 0.5f),
                     (int)(app->viewport.height * dpi.y + 0.5f));
-    renderer_draw(&app->renderer, &app->scene, &app->cam, app->view_mode);
+
+    RenderInput in = { 0 };
+    in.scene      = &app->scene;
+    in.cam        = &app->cam;
+    in.mode       = app->view_mode;
+    in.gizmo      = &app->gizmo;
+    in.ghost      = app->ghost_active ? &app->ghost : NULL;
+    in.snap       = app->snap;
+    in.snap_valid = app->snap_valid;
+    renderer_draw(&app->renderer, &in);
 
     /* 5. Composite: scene underneath, ImGui on top. */
     BeginDrawing();

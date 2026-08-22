@@ -3,6 +3,10 @@
 #include "ui/theme.h"
 #include "app/app.h"
 #include "app/paths.h"
+#include "parts/part_inst.h"
+
+#include <ctype.h>
+#include <math.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -106,11 +110,7 @@ static void draw_menu_bar(AppState *app)
     if (!igBeginMainMenuBar()) return;
 
     if (igBeginMenu("File", true)) {
-        if (igMenuItem_Bool("New Project", MOD "+N", false, true)) {
-            scene_clear(&app->scene);
-            app_sim_reset(app);
-            app_status(app, "New project");
-        }
+        if (igMenuItem_Bool("New Project", MOD "+N", false, true)) app_new_project(app);
         igMenuItem_Bool("Open Project...", MOD "+O", false, false);
         igSeparator();
         igMenuItem_Bool("Save", MOD "+S", false, false);
@@ -124,14 +124,21 @@ static void draw_menu_bar(AppState *app)
     }
 
     if (igBeginMenu("Edit", true)) {
-        igMenuItem_Bool("Undo", MOD "+Z", false, false);
-        igMenuItem_Bool("Redo", MOD "+Shift+Z", false, false);
+        char undo_label[96], redo_label[96];
+        snprintf(undo_label, sizeof(undo_label), "Undo %s", undo_undo_label(&app->undo));
+        snprintf(redo_label, sizeof(redo_label), "Redo %s", undo_redo_label(&app->undo));
+        if (igMenuItem_Bool(undo_label, MOD "+Z", false, undo_can_undo(&app->undo))) app_undo(app);
+        if (igMenuItem_Bool(redo_label, MOD "+Shift+Z", false, undo_can_redo(&app->undo))) app_redo(app);
         igSeparator();
-        igMenuItem_Bool("Duplicate", MOD "+D", false, false);
-        igMenuItem_Bool("Delete", "Del", false, false);
+        bool has_sel = scene_selection_count(&app->scene) > 0;
+        if (igMenuItem_Bool("Duplicate", MOD "+D", false, has_sel)) app_duplicate_selection(app);
+        if (igMenuItem_Bool("Delete", "Del", false, has_sel)) app_delete_selection(app);
         igSeparator();
-        igMenuItem_Bool("Select All", MOD "+A", false, false);
-        igMenuItem_Bool("Deselect All", "Esc", false, false);
+        if (igMenuItem_Bool("Select All", MOD "+A", false, app->scene.count > 0)) scene_select_all(&app->scene);
+        if (igMenuItem_Bool("Deselect All", "Esc", false, has_sel)) scene_select_none(&app->scene);
+        igSeparator();
+        if (igMenuItem_Bool("Move tool", "W", app->gizmo.mode == GIZMO_TRANSLATE, true)) app->gizmo.mode = GIZMO_TRANSLATE;
+        if (igMenuItem_Bool("Rotate tool", "E", app->gizmo.mode == GIZMO_ROTATE, true)) app->gizmo.mode = GIZMO_ROTATE;
         igEndMenu();
     }
 
@@ -146,8 +153,9 @@ static void draw_menu_bar(AppState *app)
         igSeparator();
         igMenuItem_BoolPtr("Show Grid", "G", &app->renderer.show_grid, true);
         igMenuItem_BoolPtr("Show Axes", NULL, &app->renderer.show_axes, true);
+        igMenuItem_BoolPtr("Show Mount Points", "M", &app->renderer.show_mounts, true);
         igSeparator();
-        if (igMenuItem_Bool("Frame All", "F", false, true)) viewcam_frame(&app->cam, scene_bounds(&app->scene));
+        if (igMenuItem_Bool("Frame All / Selection", "F", false, true)) app_frame_selection(app);
         if (igMenuItem_Bool("Reset Camera", "Home", false, true)) viewcam_reset(&app->cam);
         igSeparator();
         if (igMenuItem_Bool("Reset Panel Layout", NULL, false, true)) app->rebuild_layout = true;
@@ -225,11 +233,32 @@ static void draw_toolbar(AppState *app)
         igTextDisabled0("|");
         igSameLine(0.0f, 12.0f);
 
+        if (tool_button(ICON_FA_ROTATE_LEFT, "Undo (" MOD "+Z)", undo_can_undo(&app->undo), false)) app_undo(app);
+        igSameLine(0.0f, 4.0f);
+        if (tool_button(ICON_FA_ROTATE_RIGHT, "Redo (" MOD "+Shift+Z)", undo_can_redo(&app->undo), false)) app_redo(app);
+
+        igSameLine(0.0f, 12.0f);
+        igTextDisabled0("|");
+        igSameLine(0.0f, 12.0f);
+
         if (tool_button(ICON_FA_BORDER_ALL, "Toggle grid (G)", true, app->renderer.show_grid))
             app->renderer.show_grid = !app->renderer.show_grid;
         igSameLine(0.0f, 4.0f);
-        if (tool_button(ICON_FA_EXPAND, "Frame all (F)", true, false))
-            viewcam_frame(&app->cam, scene_bounds(&app->scene));
+        if (tool_button(ICON_FA_EXPAND, "Frame all / selection (F)", true, false))
+            app_frame_selection(app);
+
+        igSameLine(0.0f, 12.0f);
+        igTextDisabled0("|");
+        igSameLine(0.0f, 12.0f);
+
+        if (tool_button(ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "Move tool (W)", true, app->gizmo.mode == GIZMO_TRANSLATE))
+            app->gizmo.mode = GIZMO_TRANSLATE;
+        igSameLine(0.0f, 4.0f);
+        if (tool_button(ICON_FA_ROTATE, "Rotate tool (E)", true, app->gizmo.mode == GIZMO_ROTATE))
+            app->gizmo.mode = GIZMO_ROTATE;
+        igSameLine(0.0f, 4.0f);
+        if (tool_button(ICON_FA_CIRCLE_NODES, "Show mount points (M)", true, app->renderer.show_mounts))
+            app->renderer.show_mounts = !app->renderer.show_mounts;
 
         igSameLine(0.0f, 12.0f);
         igTextDisabled0("|");
@@ -283,43 +312,260 @@ static void draw_status_bar(AppState *app)
 
 /* ------------------------------------------------------------------ panels */
 
+/* Case-insensitive substring test, for the library filter box. */
+static bool contains_ci(const char *hay, const char *needle)
+{
+    if (!needle || !*needle) return true;
+    for (const char *h = hay; *h; h++) {
+        const char *a = h, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
 static void panel_part_library(AppState *app)
 {
     if (!app->settings.panel_part_library) return;
     if (igBegin(WIN_PART_LIBRARY, &app->settings.panel_part_library, 0)) {
+
         igSetNextItemWidth(-1.0f);
         igInputTextWithHint("##filter", ICON_FA_MAGNIFYING_GLASS "  Filter parts", g_lib_filter,
                             sizeof(g_lib_filter), 0, NULL, NULL);
+
+        int total = part_def_count();
+        int shown = 0;
+        for (int i = 0; i < total; i++) {
+            const PartDef *d = part_def_at(i);
+            if (contains_ci(d->name, g_lib_filter) ||
+                contains_ci(part_category_name(d->category), g_lib_filter)) shown++;
+        }
+        igTextDisabled("%d of %d parts", shown, total);
         igSeparator();
-        igTextDisabled0("0 parts");
+
+        if (igBeginChild_Str("##partlist", IV2_ZERO, 0, 0)) {
+            bool filtering = (g_lib_filter[0] != '\0');
+
+            for (int cat = 0; cat < CAT_COUNT; cat++) {
+                /* Count what survives the filter before drawing the header,
+                 * so empty categories disappear while searching. */
+                int in_cat = 0;
+                for (int i = 0; i < total; i++) {
+                    const PartDef *d = part_def_at(i);
+                    if ((int)d->category != cat) continue;
+                    if (contains_ci(d->name, g_lib_filter) ||
+                        contains_ci(part_category_name(d->category), g_lib_filter)) in_cat++;
+                }
+                if (in_cat == 0) continue;
+
+                ImGuiTreeNodeFlags tflags = ImGuiTreeNodeFlags_SpanAvailWidth;
+                if (filtering || cat == CAT_ROTATING) tflags |= ImGuiTreeNodeFlags_DefaultOpen;
+                if (!igCollapsingHeader_TreeNodeFlags(part_category_name((PartCategory)cat), tflags)) continue;
+
+                for (int i = 0; i < total; i++) {
+                    const PartDef *d = part_def_at(i);
+                    if ((int)d->category != cat) continue;
+                    if (!contains_ci(d->name, g_lib_filter) &&
+                        !contains_ci(part_category_name(d->category), g_lib_filter)) continue;
+
+                    igPushID_Int(i);
+                    igSelectable_Bool(d->name, app->drag_def == i, 0, iv2(0.0f, 0.0f));
+
+                    /* Press and drag to carry the part into the viewport. */
+                    if (igIsItemActive() && igIsMouseDragging(ImGuiMouseButton_Left, 4.0f))
+                        app->drag_def = i;
+
+                    if (igIsItemHovered(0)) {
+                        if (igBeginTooltip()) {
+                            igPushTextWrapPos(340.0f);
+                            igTextUnformatted(d->name, NULL);
+                            igSeparator();
+                            igTextWrapped0(d->desc);
+                            igSpacing();
+                            igTextDisabled("%s  -  %s  -  %d parameters",
+                                           part_category_name(d->category),
+                                           material_info(d->material)->name, d->param_count);
+                            igTextDisabled0("drag into the viewport to place");
+                            igPopTextWrapPos();
+                            igEndTooltip();
+                        }
+                    }
+                    if (igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left) && igIsItemHovered(0))
+                        app_place_part(app, i, (Vector3){ 0.0f, 0.0f, 0.0f });
+
+                    igPopID();
+                }
+            }
+        }
+        igEndChild();
     }
     igEnd();
+}
+
+/* One parameter row. Returns true while the value is being edited, and sets
+ * *done when the user lets go, which is when undo should record. */
+static bool param_widget(PartInstance *p, int index, bool *done)
+{
+    const PartDef *d = part_inst_def(p);
+    const ParamDef *pd = &d->params[index];
+    bool changed = false;
+
+    igPushID_Int(index);
+    igSetNextItemWidth(-1.0f);
+
+    switch (pd->type) {
+        case PARAM_BOOL: {
+            bool v = p->params[index] >= 0.5f;
+            if (igCheckbox(pd->name, &v)) { part_inst_set_param(p, index, v ? 1.0f : 0.0f); changed = true; }
+            break;
+        }
+        case PARAM_ENUM: {
+            int v = (int)(p->params[index] + 0.5f);
+            if (igCombo_Str_arr("##v", &v, pd->labels, pd->label_count, -1)) {
+                part_inst_set_param(p, index, (float)v);
+                changed = true;
+            }
+            break;
+        }
+        case PARAM_INT: {
+            int v = (int)(p->params[index] + 0.5f);
+            if (igSliderInt("##v", &v, (int)pd->min, (int)pd->max, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                part_inst_set_param(p, index, (float)v);
+                changed = true;
+            }
+            break;
+        }
+        default: {
+            char fmt[32];
+            snprintf(fmt, sizeof(fmt), (pd->max - pd->min) < 6.0f ? "%%.2f %s" : "%%.1f %s", pd->unit);
+            float v = p->params[index];
+            if (igSliderFloat("##v", &v, pd->min, pd->max, fmt, ImGuiSliderFlags_AlwaysClamp)) {
+                part_inst_set_param(p, index, v);
+                changed = true;
+            }
+            break;
+        }
+    }
+
+    if (done && igIsItemDeactivatedAfterEdit()) *done = true;
+    if (igIsItemHovered(ImGuiHoveredFlags_DelayNormal) && pd->tip && *pd->tip) igSetTooltip0(pd->tip);
+    igPopID();
+    return changed;
+}
+
+static void inspector_single(AppState *app, PartInstance *p)
+{
+    const PartDef *d = part_inst_def(p);
+    if (!d) return;
+
+    igSeparatorText(d->name);
+    igTextDisabled("%s  -  %s", part_category_name(d->category), material_info(d->material)->name);
+    igPushTextWrapPos(0.0f);
+    igTextDisabled0(d->desc);
+    igPopTextWrapPos();
+    igSpacing();
+
+    igText("Mass  %.3f kg", part_inst_mass(p));
+
+    igSeparatorText("Placement");
+    bool done = false;
+    float pos[3] = { p->pos.x, p->pos.y, p->pos.z };
+    igSetNextItemWidth(-1.0f);
+    if (igDragFloat3("##pos", pos, 0.05f, -500.0f, 500.0f, "%.2f cm", 0)) {
+        Vector3 delta = { pos[0] - p->pos.x, pos[1] - p->pos.y, pos[2] - p->pos.z };
+        /* Move everything that is selected, so a multi-selection stays together. */
+        for (int i = 0; i < app->scene.count; i++) {
+            if (!app->scene.selected[i]) continue;
+            app->scene.parts[i].pos.x += delta.x;
+            app->scene.parts[i].pos.y += delta.y;
+            app->scene.parts[i].pos.z += delta.z;
+        }
+    }
+    if (igIsItemDeactivatedAfterEdit()) done = true;
+    igTextDisabled0("position  x  y  z");
+
+    float rot[3] = { p->rot.x, p->rot.y, p->rot.z };
+    igSetNextItemWidth(-1.0f);
+    if (igDragFloat3("##rot", rot, 0.5f, -360.0f, 360.0f, "%.1f deg", 0)) {
+        p->rot = (Vector3){ rot[0], rot[1], rot[2] };
+        app->scene.dirty = true;
+    }
+    if (igIsItemDeactivatedAfterEdit()) done = true;
+    igTextDisabled0("rotation  x  y  z");
+
+    if (d->param_count > 0) {
+        igSeparatorText("Parameters");
+        for (int i = 0; i < d->param_count; i++) {
+            igText("%s", d->params[i].name);
+            param_widget(p, i, &done);
+        }
+    }
+
+    igSeparatorText("Connection");
+    char link_buf[160];
+    const char *link = scene_link_text(&app->scene, app->scene.active, link_buf, (int)sizeof(link_buf));
+    if (link) {
+        igTextColored(ivrgb(THEME_GREEN), "%s", ICON_FA_LINK "  attached to");
+        igTextWrapped0(link);
+        igTextDisabled0("It follows that mount point when the other part is resized.");
+        if (igButton("Detach", iv2(-1.0f, 0.0f))) {
+            scene_unlink(&app->scene, app->scene.active);
+            app_commit(app, "Detach");
+        }
+    } else {
+        igTextDisabled0("Free. Drag it near a matching mount point to attach it.");
+    }
+
+    igSeparatorText("Mount points");
+    ResolvedMount ms[MAX_RESOLVED_MOUNTS];
+    int n = part_inst_mounts(p, ms, MAX_RESOLVED_MOUNTS);
+    if (n == 0) {
+        igTextDisabled0("This part has no connection points.");
+    } else if (igBeginTable("##mounts", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp, IV2_ZERO, 0.0f)) {
+        for (int i = 0; i < n; i++) {
+            igTableNextRow(0, 0.0f);
+            igTableSetColumnIndex(0);
+            igText("%s", ms[i].name);
+            igTableSetColumnIndex(1);
+            igTextDisabled("%s %s", mount_type_name(ms[i].type), ms[i].socket ? "(socket)" : "(plug)");
+        }
+        igEndTable();
+    }
+
+    if (done) app_commit(app, "Edit part");
 }
 
 static void panel_inspector(AppState *app)
 {
     if (!app->settings.panel_inspector) return;
     if (igBegin(WIN_INSPECTOR, &app->settings.panel_inspector, 0)) {
-        igSeparatorText("Selection");
-        igTextDisabled0("Nothing selected.");
+        int sel = scene_selection_count(&app->scene);
+        PartInstance *p = scene_active_part(&app->scene);
+
+        if (sel == 0 || !p) {
+            igTextDisabled0("Nothing selected.");
+            igSpacing();
+            igTextWrapped0("Drag a part out of the library on the left, then click it here "
+                           "to change its dimensions.");
+        } else {
+            if (sel > 1) {
+                igTextColored(ivrgb(THEME_YELLOW), "%d parts selected", sel);
+                igTextDisabled0("Editing the one clicked last; moving affects all of them.");
+                igSpacing();
+            }
+            inspector_single(app, p);
+        }
 
         igSeparatorText("Viewport");
         bool is3d = (app->view_mode == VIEW_3D);
         if (igRadioButton_Bool("3D", is3d)) app_set_view_mode(app, VIEW_3D);
         igSameLine(0.0f, 10.0f);
         if (igRadioButton_Bool("2D top", !is3d)) app_set_view_mode(app, VIEW_2D);
-
         igCheckbox("Grid", &app->renderer.show_grid);
         igSameLine(0.0f, 10.0f);
         igCheckbox("Axes", &app->renderer.show_axes);
-
-        igText("Pivot   %.1f, %.1f, %.1f", app->cam.target.x, app->cam.target.y, app->cam.target.z);
-        if (is3d) {
-            igText("Distance %.1f cm", app->cam.distance);
-            igText("Yaw %.0f deg  Pitch %.0f deg", app->cam.yaw * RAD2DEGF, app->cam.pitch * RAD2DEGF);
-        } else {
-            igText("View height %.1f cm", app->cam.ortho_height);
-        }
+        igSameLine(0.0f, 10.0f);
+        igCheckbox("Mounts", &app->renderer.show_mounts);
     }
     igEnd();
 }
@@ -335,6 +581,10 @@ static void panel_sim_output(AppState *app)
                 igText("Sim time     %.3f s", app->sim_time);
                 igText("Frame time   %.2f ms", GetFrameTime() * 1000.0f);
                 igText("Parts        %d", scene_part_count(&app->scene));
+                igText("Selected     %d", scene_selection_count(&app->scene));
+                double mass = 0.0;
+                for (int i = 0; i < app->scene.count; i++) mass += part_inst_mass(&app->scene.parts[i]);
+                igText("Total mass   %.2f kg", mass);
                 igEndTabItem();
             }
             if (igBeginTabItem(ICON_FA_CHART_LINE "  Graphs", NULL, 0)) {
