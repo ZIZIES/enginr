@@ -3,6 +3,7 @@
 #include "parts/part_inst.h"
 #include "scene/scene.h"
 #include "app/undo.h"
+#include "sim/engine.h"
 
 #include "raymath.h"
 #include <stdio.h>
@@ -280,6 +281,163 @@ static void test_undo(void)
     undo_free(&u);
 }
 
+/* ---------------------------------------------------------- kinematics */
+
+static void test_kinematics(void)
+{
+    printf("crank-slider kinematics\n");
+
+    /* 86 x 70 bore and stroke on a 130 mm rod, spinning at 3000 rpm.
+     * Everything below was worked out by hand from the geometry. */
+    SliderCrank c = { .stroke_mm = 70.0, .rod_mm = 130.0, .bore_mm = 86.0, .phase_deg = 0.0 };
+    SliderState st;
+
+    kin_solve(&c, 0.0, 3000.0, &st);
+    check_near((float)st.pos_mm, 0.0f, 0.001f, "TDC: piston is at the top");
+    check_near((float)st.height_mm, 165.0f, 0.001f, "TDC: pin sits at throw + rod = 165 mm");
+    check_near((float)st.vel_ms, 0.0f, 0.001f, "TDC: piston is momentarily stopped");
+    /* a = w^2 * (r + r^2/l) = 98696 * (0.035 + 0.001225/0.130) */
+    check_near((float)st.accel_g, 447.08f, 0.5f, "TDC: acceleration in g");
+
+    kin_solve(&c, 180.0, 3000.0, &st);
+    check_near((float)st.pos_mm, 70.0f, 0.001f, "BDC: piston has travelled one full stroke");
+    check_near((float)st.height_mm, 95.0f, 0.001f, "BDC: pin sits at rod - throw = 95 mm");
+    check_near((float)st.vel_ms, 0.0f, 0.001f, "BDC: piston is momentarily stopped");
+    /* a = w^2 * (-r + r^2/l) */
+    check_near((float)st.accel_g, -257.36f, 0.5f, "BDC: acceleration is lower and reversed");
+
+    /* The classic asymmetry: TDC pulls harder than BDC pushes. */
+    SliderState top, bot;
+    kin_solve(&c, 0.0, 3000.0, &top);
+    kin_solve(&c, 180.0, 3000.0, &bot);
+    check(fabs(top.accel_g) > fabs(bot.accel_g),
+          "TDC acceleration exceeds BDC (%.0f g vs %.0f g)", top.accel_g, fabs(bot.accel_g));
+
+    check_near((float)kin_peak_accel_g(&c, 3000.0), 447.08f, 0.5f, "peak acceleration over the revolution");
+    check_near((float)kin_mean_piston_speed(70.0, 3000.0), 7.0f, 0.001f, "mean piston speed at 3000 rpm");
+    check_near((float)kin_swept_volume_cc(86.0, 70.0), 406.65f, 0.05f, "swept volume of one cylinder");
+    check_near((float)kin_rod_ratio(130.0, 70.0), 1.857f, 0.002f, "rod to stroke ratio");
+
+    /* Acceleration scales with the square of speed. */
+    SliderState a3, a6;
+    kin_solve(&c, 0.0, 3000.0, &a3);
+    kin_solve(&c, 0.0, 6000.0, &a6);
+    check_near((float)(a6.accel_g / a3.accel_g), 4.0f, 0.01f, "doubling rpm quadruples acceleration");
+
+    /* Motion is symmetric about TDC. */
+    SliderState p60, m60;
+    kin_solve(&c, 60.0, 3000.0, &p60);
+    kin_solve(&c, -60.0, 3000.0, &m60);
+    check_near((float)p60.pos_mm, (float)m60.pos_mm, 0.001f, "position is symmetric either side of TDC");
+
+    /* Half stroke does not happen at 90 degrees: the rod angle delays it. */
+    SliderState at90;
+    kin_solve(&c, 90.0, 3000.0, &at90);
+    check(at90.pos_mm > 35.0, "at 90 deg the piston is already past half stroke (%.2f mm)", at90.pos_mm);
+
+    /* A shorter rod makes everything more violent. */
+    SliderCrank shortrod = c;
+    shortrod.rod_mm = 105.0;
+    check(kin_peak_accel_g(&shortrod, 3000.0) > kin_peak_accel_g(&c, 3000.0),
+          "a shorter rod raises peak piston acceleration");
+
+    /* Phasing offsets the whole motion. */
+    SliderCrank second = c;
+    second.phase_deg = 180.0;
+    SliderState s1, s2;
+    kin_solve(&c, 0.0, 3000.0, &s1);
+    kin_solve(&second, 0.0, 3000.0, &s2);
+    check_near((float)(s2.pos_mm - s1.pos_mm), 70.0f, 0.001f,
+               "a 180 degree twin has one piston up while the other is down");
+
+    second.phase_deg = 0.0;
+    kin_solve(&second, 0.0, 3000.0, &s2);
+    check_near((float)(s2.pos_mm - s1.pos_mm), 0.0f, 0.001f,
+               "a 360 degree twin has both pistons together");
+}
+
+/* ------------------------------------------------------ animated assembly */
+
+static void test_engine_pose(void)
+{
+    printf("assembly animation\n");
+    Scene s;
+    scene_init(&s);
+
+    int ci = scene_add(&s, part_def_index("crankshaft"), (Vector3){ 0, 20, 0 });
+    part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "stroke"), 70.0f);
+    part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "throws"), 2.0f);
+    part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "phasing"),
+                        (float)PHASE_PRESET_180_TWIN);
+
+    /* Two rods on the two journals, a piston on each rod. */
+    for (int t = 0; t < 2; t++) {
+        PartInstance rod;
+        part_inst_init(&rod, part_def_index("conrod"));
+        rod.pos = s.parts[ci].pos;
+        SnapResult sr = scene_find_snap(&s, &rod, -1, 1.0e6f);
+        /* Steer the rod onto journal t. */
+        sr.target_copy = t;
+        ResolvedMount pm;
+        part_inst_find_mount(&s.parts[ci], sr.target_def, t, &pm);
+        ResolvedMount rm;
+        part_inst_find_mount(&rod, sr.my_def, sr.my_copy, &rm);
+        rod.pos = Vector3Add(rod.pos, Vector3Subtract(pm.pos, rm.pos));
+        int ri = scene_add_instance(&s, &rod);
+        scene_link(&s, ri, &sr);
+
+        PartInstance pist;
+        part_inst_init(&pist, part_def_index("piston"));
+        pist.pos = s.parts[ri].pos;
+        SnapResult ps = scene_find_snap(&s, &pist, -1, 1.0e6f);
+        check(ps.found && ps.target_part == ri, "piston %d attaches to its rod", t + 1);
+        pist.pos = Vector3Add(pist.pos, ps.offset);
+        int pi = scene_add_instance(&s, &pist);
+        scene_link(&s, pi, &ps);
+    }
+    scene_resolve_links(&s);
+
+    EngineModel em;
+    engine_build(&s, &em);
+    check(em.has_crank && em.runnable, "engine model recognises the assembly");
+    check(em.throw_count == 2, "two throws found");
+    check(em.cyl_count == 2, "two rods found (got %d)", em.cyl_count);
+    check(em.cyl[0].piston_index >= 0 && em.cyl[1].piston_index >= 0, "both pistons found");
+    check_near((float)em.displacement_cc, 813.3f, 1.0f, "displacement of an 86 x 70 twin");
+
+    /* Pose at top dead centre for cylinder 1, then half a turn later. */
+    engine_apply_pose(&s, &em, 0.0);
+    float top1 = s.parts[em.cyl[0].piston_index].pos.y;
+    float bot2 = s.parts[em.cyl[1].piston_index].pos.y;
+
+    /* 180 deg crank: the two pistons must be 70 mm = 7 scene units apart. */
+    check_near(top1 - bot2, 7.0f, 0.02f, "180 deg crank holds the pistons one stroke apart");
+
+    engine_apply_pose(&s, &em, 180.0);
+    float after1 = s.parts[em.cyl[0].piston_index].pos.y;
+    check_near(top1 - after1, 7.0f, 0.02f, "half a turn drops piston 1 by the full stroke");
+
+    engine_apply_pose(&s, &em, 360.0);
+    float back1 = s.parts[em.cyl[0].piston_index].pos.y;
+    check_near(back1, top1, 0.02f, "a full turn brings piston 1 back to the top");
+
+    /* The rod really does lean over on the way down. */
+    engine_apply_pose(&s, &em, 90.0);
+    check(fabsf(s.parts[em.cyl[0].rod_index].rot.x) > 10.0f,
+          "rod leans at 90 deg (%.1f deg)", s.parts[em.cyl[0].rod_index].rot.x);
+    engine_apply_pose(&s, &em, 0.0);
+    check_near(s.parts[em.cyl[0].rod_index].rot.x, 0.0f, 0.01f, "rod is upright at TDC");
+
+    /* A 360 degree crank moves them together instead. */
+    part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "phasing"),
+                        (float)PHASE_PRESET_360_TWIN);
+    engine_build(&s, &em);
+    engine_apply_pose(&s, &em, 0.0);
+    check_near(s.parts[em.cyl[0].piston_index].pos.y,
+               s.parts[em.cyl[1].piston_index].pos.y, 0.02f,
+               "360 deg crank moves both pistons together");
+}
+
 /* --------------------------------------------------------------- picking */
 
 static void test_picking(void)
@@ -316,6 +474,8 @@ int selftest_run(void)
     test_links();
     test_undo();
     test_picking();
+    test_kinematics();
+    test_engine_pose();
 
     printf("----------------\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail;

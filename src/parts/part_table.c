@@ -847,7 +847,7 @@ static PartDef PART_TABLE[] = {
     .material = MAT_ALUMINIUM, .color = 0xAEB4BC,
     .params = {
         P_I("Runners",      "runners",   1,   8,   2,        "One per cylinder."),
-        P_F("Runner length","run_len",  60, 700, 250, "mm",  "Plenum to port."),
+        P_F("Runner length","run_len",  60, 700, 160, "mm",  "Plenum to port. Long thin runners fill the cylinder better at low rpm."),
         P_F("Runner bore",  "run_dia",  16,  80,  38, "mm",  "Runner inside diameter."),
         P_F("Plenum volume","plenum",  0.2,  12,   2, "L",   "Air reservoir the runners draw from."),
         P_F("Spacing",      "spacing",  40, 220,  92, "mm",  "Matches the head port spacing."),
@@ -927,7 +927,7 @@ static PartDef PART_TABLE[] = {
     .params = {
         P_I("Cylinders",     "cyl",       1,   8,   2,       "One primary per cylinder."),
         P_F("Primary bore",  "prim_dia", 20,  90,  38, "mm", "Primary pipe diameter."),
-        P_F("Primary length","prim_len",150,1000, 450, "mm", "Port to collector."),
+        P_F("Primary length","prim_len",150,1000, 280, "mm", "Port to collector."),
         P_F("Collector bore","coll_dia", 30, 130,  55, "mm", "Where the primaries meet."),
         P_F("Spacing",       "spacing",  40, 220,  92, "mm", "Matches the head port spacing."),
         P_END

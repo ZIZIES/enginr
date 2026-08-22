@@ -222,6 +222,21 @@ int scene_pick(const Scene *s, Ray ray)
 
 /* ------------------------------------------------------------- snapping */
 
+/* True when something is already bolted to that exact mount point. Joints
+ * are one to one: a crank journal takes a single rod, not a stack of them. */
+static bool mount_taken(const Scene *s, int part_index, int mount_def, int mount_copy,
+                        int ignore_index)
+{
+    unsigned uid = s->parts[part_index].uid;
+    for (int i = 0; i < s->count; i++) {
+        if (i == ignore_index || i == part_index) continue;
+        const PartLink *l = &s->parts[i].link;
+        if (l->parent_uid != uid) continue;
+        if (l->parent_mount_def == mount_def && l->parent_mount_copy == mount_copy) return true;
+    }
+    return false;
+}
+
 SnapResult scene_find_snap(const Scene *s, const PartInstance *moving,
                            int ignore_index, float radius)
 {
@@ -244,6 +259,7 @@ SnapResult scene_find_snap(const Scene *s, const PartInstance *moving,
             for (int b = 0; b < tn; b++) {
                 if (!mount_types_compatible(mine[a].type, mine[a].socket,
                                             theirs[b].type, theirs[b].socket)) continue;
+                if (mount_taken(s, pi, theirs[b].def_index, theirs[b].copy, ignore_index)) continue;
                 float d = Vector3Distance(mine[a].pos, theirs[b].pos);
                 if (d >= best) continue;
                 best = d;

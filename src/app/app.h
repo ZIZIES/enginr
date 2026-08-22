@@ -13,6 +13,7 @@
 #include "scene/viewcam.h"
 #include "scene/gizmo.h"
 #include "render/render.h"
+#include "sim/engine.h"
 
 /* How close two mount points have to be, in scene units, before they lock
  * together. Roughly 2.5 cm, which is a comfortable grab at working zoom. */
@@ -38,7 +39,10 @@ typedef struct AppState {
     SimState sim_state;
     bool     step_request;
     double   sim_time;
+    double   crank_angle;      /* degrees, 0 .. 720 over a four-stroke cycle */
     float    rpm;
+    float    step_degrees;     /* how far one Step advances the crank */
+    EngineModel engine;
 
     /* Viewport (central dock node) in window pixels ------------------- */
     Rectangle viewport;
@@ -71,6 +75,7 @@ void app_sim_reset(AppState *app);
 
 /* Editing, all of which register with undo. */
 void app_new_project(AppState *app);
+void app_load_preset(AppState *app, int preset_index);
 void app_place_part(AppState *app, int def_index, Vector3 pos);
 void app_delete_selection(AppState *app);
 void app_duplicate_selection(AppState *app);

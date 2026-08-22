@@ -1,5 +1,6 @@
 #include "app/app.h"
 #include "ui/ui.h"
+#include "app/presets.h"
 #include "rlImGui.h"
 #include "raymath.h"
 
@@ -25,7 +26,10 @@ void app_init(AppState *app)
     app->sim_state    = SIM_STOPPED;
     app->step_request = false;
     app->sim_time     = 0.0;
+    app->crank_angle  = 0.0;
     app->rpm          = 1000.0f;
+    app->step_degrees = 10.0f;
+    engine_build(&app->scene, &app->engine);
 
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
@@ -64,8 +68,9 @@ void app_sim_step(AppState *app)  { app->step_request = true; if (app->sim_state
 
 void app_sim_reset(AppState *app)
 {
-    app->sim_state = SIM_STOPPED;
-    app->sim_time  = 0.0;
+    app->sim_state   = SIM_STOPPED;
+    app->sim_time    = 0.0;
+    app->crank_angle = 0.0;
     app->step_request = false;
     app_status(app, "Simulation reset");
 }
@@ -84,6 +89,17 @@ void app_new_project(AppState *app)
     undo_reset(&app->undo, &app->scene);
     app_sim_reset(app);
     app_status(app, "New project");
+}
+
+void app_load_preset(AppState *app, int index)
+{
+    const EnginePreset *p = preset_at(index);
+    if (!p || !preset_build(&app->scene, index)) { app_status(app, "Could not build that preset"); return; }
+    undo_reset(&app->undo, &app->scene);
+    app_sim_reset(app);
+    engine_build(&app->scene, &app->engine);
+    app_frame_selection(app);
+    app_status(app, "Loaded %s", p->name);
 }
 
 void app_place_part(AppState *app, int def_index, Vector3 pos)
@@ -326,13 +342,24 @@ void app_frame(AppState *app)
     bool camera_free = !app->gizmo.dragging && app->drag_def < 0;
     viewcam_update(&app->cam, app->view_mode, app->viewport_hovered && camera_free, app->viewport);
 
-    /* 3. Advance simulated time. */
+    /* 3. Advance the crankshaft. At n rpm it turns 6n degrees per second. */
+    double deg_per_sec = (double)app->rpm * 6.0;
     if (app->sim_state == SIM_RUNNING) {
-        app->sim_time += (double)GetFrameTime();
+        double dt = (double)GetFrameTime();
+        if (dt > 0.1) dt = 0.1;        /* never jump after a stall */
+        app->sim_time    += dt;
+        app->crank_angle += deg_per_sec * dt;
     } else if (app->step_request) {
-        app->sim_time += 1.0 / 60.0;
+        app->crank_angle += app->step_degrees;
+        if (deg_per_sec > 1e-6) app->sim_time += app->step_degrees / deg_per_sec;
         app->step_request = false;
     }
+    app->crank_angle = fmod(app->crank_angle, 720.0);
+    if (app->crank_angle < 0.0) app->crank_angle += 720.0;
+
+    /* 3b. Work out what the user has built, then pose it. */
+    engine_build(&app->scene, &app->engine);
+    engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
 
     /* 4. Render the scene offscreen at real device resolution so it stays
      *    sharp on a HiDPI display. */

@@ -4,6 +4,8 @@
 #include "app/app.h"
 #include "app/paths.h"
 #include "parts/part_inst.h"
+#include "sim/engine.h"
+#include "app/presets.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -19,6 +21,8 @@
 #else
 #  define MOD "Ctrl"
 #endif
+
+#define GRAPH_SAMPLES 361
 
 #define WIN_PART_LIBRARY  ICON_FA_CUBES "  Part Library"
 #define WIN_INSPECTOR     ICON_FA_SLIDERS "  Inspector"
@@ -111,6 +115,21 @@ static void draw_menu_bar(AppState *app)
 
     if (igBeginMenu("File", true)) {
         if (igMenuItem_Bool("New Project", MOD "+N", false, true)) app_new_project(app);
+        if (igBeginMenu("New from Preset", true)) {
+            for (int i = 0; i < preset_count(); i++) {
+                const EnginePreset *pr = preset_at(i);
+                if (igMenuItem_Bool(pr->name, NULL, false, true)) app_load_preset(app, i);
+                if (igIsItemHovered(0)) {
+                    if (igBeginTooltip()) {
+                        igPushTextWrapPos(340.0f);
+                        igTextWrapped0(pr->desc);
+                        igPopTextWrapPos();
+                        igEndTooltip();
+                    }
+                }
+            }
+            igEndMenu();
+        }
         igMenuItem_Bool("Open Project...", MOD "+O", false, false);
         igSeparator();
         igMenuItem_Bool("Save", MOD "+S", false, false);
@@ -259,6 +278,19 @@ static void draw_toolbar(AppState *app)
         igSameLine(0.0f, 4.0f);
         if (tool_button(ICON_FA_CIRCLE_NODES, "Show mount points (M)", true, app->renderer.show_mounts))
             app->renderer.show_mounts = !app->renderer.show_mounts;
+
+        igSameLine(0.0f, 12.0f);
+        igTextDisabled0("|");
+        igSameLine(0.0f, 12.0f);
+
+        igTextDisabled0("RPM");
+        igSameLine(0.0f, 6.0f);
+        igSetNextItemWidth(190.0f);
+        igSliderFloat("##rpm", &app->rpm, 0.0f, 12000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+        if (igIsItemHovered(0)) igSetTooltip0("Crankshaft speed the animation and the readout use.");
+
+        igSameLine(0.0f, 12.0f);
+        igTextDisabled("%.0f deg", app->crank_angle);
 
         igSameLine(0.0f, 12.0f);
         igTextDisabled0("|");
@@ -576,19 +608,134 @@ static void panel_sim_output(AppState *app)
     if (igBegin(WIN_SIM_OUTPUT, &app->settings.panel_sim_output, 0)) {
         if (igBeginTabBar("##simtabs", ImGuiTabBarFlags_None)) {
             if (igBeginTabItem("Readout", NULL, 0)) {
+                const EngineModel *em = &app->engine;
+
+                igBeginGroup();
+                igSeparatorText("Engine");
+                if (!em->has_crank) {
+                    igTextDisabled0(em->note);
+                } else {
+                    igText("Throws          %d", em->throw_count);
+                    igText("Cylinders       %d", em->cyl_count);
+                    igText("Bore x stroke   %.1f x %.1f mm", em->bore_mm, em->stroke_mm);
+                    igText("Displacement    %.0f cc", em->displacement_cc);
+                    igText("Rod length      %.1f mm", em->rod_mm);
+                    igText("Rod / stroke    %.2f", em->rod_ratio);
+                    igText("Mean piston sp. %.2f m/s", kin_mean_piston_speed(em->stroke_mm, app->rpm));
+                    if (em->cyl_count > 0) {
+                        double pk = kin_peak_accel_g(&em->cyl[0].kin, app->rpm);
+                        igText("Peak piston acc %.0f g", pk);
+                    }
+                    igTextDisabled0(em->note);
+                }
+                igEndGroup();
+
+                igSameLine(0.0f, 26.0f);
+
+                igBeginGroup();
+                igSeparatorText("Transport");
                 igText("State        %s", app->sim_state == SIM_RUNNING ? "running"
                                         : app->sim_state == SIM_PAUSED  ? "paused" : "stopped");
+                igText("Crank angle  %.1f deg", app->crank_angle);
                 igText("Sim time     %.3f s", app->sim_time);
-                igText("Frame time   %.2f ms", GetFrameTime() * 1000.0f);
-                igText("Parts        %d", scene_part_count(&app->scene));
-                igText("Selected     %d", scene_selection_count(&app->scene));
+                igSetNextItemWidth(150.0f);
+                igSliderFloat("rpm", &app->rpm, 0.0f, 12000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                igSameLine(0.0f, 10.0f);
+                igSetNextItemWidth(120.0f);
+                igSliderFloat("step", &app->step_degrees, 0.5f, 90.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
                 double mass = 0.0;
                 for (int i = 0; i < app->scene.count; i++) mass += part_inst_mass(&app->scene.parts[i]);
-                igText("Total mass   %.2f kg", mass);
+                igText("Parts        %d   (%.1f kg)", scene_part_count(&app->scene), mass);
+                igEndGroup();
+
+                if (em->cyl_count > 0) {
+                    igSeparatorText("Cylinders");
+                    ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                         ImGuiTableFlags_SizingStretchProp;
+                    if (igBeginTable("##cyl", 7, tf, IV2_ZERO, 0.0f)) {
+                        igTableSetupColumn("Cyl", 0, 0.0f, 0);
+                        igTableSetupColumn("Crank angle", 0, 0.0f, 0);
+                        igTableSetupColumn("Below TDC", 0, 0.0f, 0);
+                        igTableSetupColumn("Pin height", 0, 0.0f, 0);
+                        igTableSetupColumn("Speed", 0, 0.0f, 0);
+                        igTableSetupColumn("Acceleration", 0, 0.0f, 0);
+                        igTableSetupColumn("Peak", 0, 0.0f, 0);
+                        igTableHeadersRow();
+
+                        for (int c = 0; c < em->throw_count; c++) {
+                            if (em->cyl[c].rod_index < 0) continue;
+                            SliderState st;
+                            kin_solve(&em->cyl[c].kin, app->crank_angle, app->rpm, &st);
+                            double peak = kin_peak_accel_g(&em->cyl[c].kin, app->rpm);
+
+                            igTableNextRow(0, 0.0f);
+                            igTableSetColumnIndex(0); igText("%d", c + 1);
+                            igTableSetColumnIndex(1); igText("%.1f deg", st.angle_deg);
+                            igTableSetColumnIndex(2); igText("%.2f mm", st.pos_mm);
+                            igTableSetColumnIndex(3); igText("%.2f mm", st.height_mm);
+                            igTableSetColumnIndex(4); igText("%.2f m/s", st.vel_ms);
+                            igTableSetColumnIndex(5);
+                            igTextColored(fabs(st.accel_g) > 8000.0 ? ivrgb(THEME_RED)
+                                        : fabs(st.accel_g) > 4000.0 ? ivrgb(THEME_YELLOW)
+                                                                    : ivrgb(THEME_TEXT),
+                                          "%.0f g", st.accel_g);
+                            igTableSetColumnIndex(6); igText("%.0f g", peak);
+                        }
+                        igEndTable();
+                    }
+                }
                 igEndTabItem();
             }
             if (igBeginTabItem(ICON_FA_CHART_LINE "  Graphs", NULL, 0)) {
-                igTextDisabled0("Nothing to plot: the workspace has no cylinders.");
+                const EngineModel *em = &app->engine;
+                if (em->cyl_count == 0) {
+                    igTextDisabled0("Nothing to plot yet: attach a rod to the crankshaft.");
+                } else {
+                    /* One full four-stroke cycle, sampled every two degrees. */
+                    static float pos[GRAPH_SAMPLES], vel[GRAPH_SAMPLES], acc[GRAPH_SAMPLES];
+                    float pmin = 1e30f, pmax = -1e30f, vmax = 0.0f, amax = 0.0f;
+
+                    int shown = 0;
+                    for (int c = 0; c < em->throw_count && shown < 4; c++) {
+                        if (em->cyl[c].rod_index < 0) continue;
+                        shown++;
+
+                        for (int i = 0; i < GRAPH_SAMPLES; i++) {
+                            double a = 720.0 * (double)i / (double)(GRAPH_SAMPLES - 1);
+                            SliderState st;
+                            kin_solve(&em->cyl[c].kin, a, app->rpm, &st);
+                            pos[i] = (float)st.pos_mm;
+                            vel[i] = (float)st.vel_ms;
+                            acc[i] = (float)st.accel_g;
+                            if (pos[i] < pmin) pmin = pos[i];
+                            if (pos[i] > pmax) pmax = pos[i];
+                            if (fabsf(vel[i]) > vmax) vmax = fabsf(vel[i]);
+                            if (fabsf(acc[i]) > amax) amax = fabsf(acc[i]);
+                        }
+                        if (vmax < 1e-4f) vmax = 1.0f;
+                        if (amax < 1e-4f) amax = 1.0f;
+
+                        char title[64];
+                        float w = igGetContentRegionAvail().x / 3.0f - 8.0f;
+                        if (w < 120.0f) w = 120.0f;
+
+                        snprintf(title, sizeof(title), "Cylinder %d", c + 1);
+                        igSeparatorText(title);
+
+                        igPlotLines_FloatPtr("##pos", pos, GRAPH_SAMPLES, 0,
+                                             "position below TDC (mm)", pmin, pmax,
+                                             iv2(w, 110.0f), sizeof(float));
+                        igSameLine(0.0f, 8.0f);
+                        igPlotLines_FloatPtr("##vel", vel, GRAPH_SAMPLES, 0,
+                                             "piston speed (m/s)", -vmax, vmax,
+                                             iv2(w, 110.0f), sizeof(float));
+                        igSameLine(0.0f, 8.0f);
+                        igPlotLines_FloatPtr("##acc", acc, GRAPH_SAMPLES, 0,
+                                             "acceleration (g)", -amax, amax,
+                                             iv2(w, 110.0f), sizeof(float));
+                        igTextDisabled0("horizontal axis: 0 to 720 degrees of crankshaft rotation");
+                    }
+                }
                 igEndTabItem();
             }
             if (igBeginTabItem(ICON_FA_TRIANGLE_EXCLAMATION "  Warnings", NULL, 0)) {
