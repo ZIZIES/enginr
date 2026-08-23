@@ -28,6 +28,7 @@
 #define WIN_INSPECTOR     ICON_FA_SLIDERS "  Inspector"
 #define WIN_SIM_OUTPUT    ICON_FA_GAUGE_HIGH "  Simulation Output"
 #define WIN_HELP          ICON_FA_CIRCLE_QUESTION "  Help"
+#define WIN_ENVIRONMENT   ICON_FA_CLOUD_SUN_RAIN "  Environment"
 
 static char g_ini_path[1200];
 static char g_lib_filter[128];
@@ -103,6 +104,7 @@ static void build_default_layout(ImGuiID root, const ImGuiViewport *vp)
 
     igDockBuilderDockWindow(WIN_PART_LIBRARY, left);
     igDockBuilderDockWindow(WIN_INSPECTOR,    right);
+    igDockBuilderDockWindow(WIN_ENVIRONMENT,  right);
     igDockBuilderDockWindow(WIN_SIM_OUTPUT,   bottom);
     igDockBuilderFinish(root);
 }
@@ -165,6 +167,7 @@ static void draw_menu_bar(AppState *app)
         igMenuItem_BoolPtr(WIN_PART_LIBRARY, NULL, &app->settings.panel_part_library, true);
         igMenuItem_BoolPtr(WIN_INSPECTOR,    NULL, &app->settings.panel_inspector,    true);
         igMenuItem_BoolPtr(WIN_SIM_OUTPUT,   NULL, &app->settings.panel_sim_output,   true);
+        igMenuItem_BoolPtr(WIN_ENVIRONMENT,  NULL, &app->settings.panel_environment,  true);
         igMenuItem_BoolPtr(WIN_HELP,         "F1", &app->settings.panel_help,         true);
         igSeparator();
         if (igMenuItem_Bool("3D View", "Tab", app->view_mode == VIEW_3D, true)) app_set_view_mode(app, VIEW_3D);
@@ -602,6 +605,118 @@ static void panel_inspector(AppState *app)
     igEnd();
 }
 
+/* --------------------------------------------------------- environment */
+
+static void panel_environment(AppState *app)
+{
+    if (!app->settings.panel_environment) return;
+    if (igBegin(WIN_ENVIRONMENT, &app->settings.panel_environment, 0)) {
+
+        igSeparatorText("Ambient");
+        double temp_min = -30.0, temp_max = 50.0;
+        double sp_min = 85.0, sp_max = 108.0;
+        double hum_min = 0.0, hum_max = 100.0;
+        double alt_min = 0.0, alt_max = 5000.0;
+        igSetNextItemWidth(-1.0f);
+        igSliderScalar("##temp", ImGuiDataType_Double, &app->atmo.temperature_c,
+                       &temp_min, &temp_max, "%.0f C", 0);
+        igTextDisabled0("Temperature -- feeds air density and volumetric efficiency directly.");
+
+        igSetNextItemWidth(-1.0f);
+        igSliderScalar("##seapress", ImGuiDataType_Double, &app->atmo.sea_level_pressure_kpa,
+                       &sp_min, &sp_max, "%.1f kPa", 0);
+        igTextDisabled0("Sea level pressure -- the weather report number, corrected for altitude below.");
+
+        igSetNextItemWidth(-1.0f);
+        igSliderScalar("##humidity", ImGuiDataType_Double, &app->atmo.relative_humidity_pct,
+                       &hum_min, &hum_max, "%.0f %%", 0);
+        igTextDisabled0("Humidity -- water vapour displaces oxygen the fuel needs to burn.");
+
+        igSetNextItemWidth(-1.0f);
+        igSliderScalar("##altitude", ImGuiDataType_Double, &app->atmo.altitude_m,
+                       &alt_min, &alt_max, "%.0f m", 0);
+        igTextDisabled0("Altitude -- thinner air at height costs real power, independent of weather.");
+
+        igSpacing();
+        igText("Local air: %.1f kPa   %.3f kg/m3   %.2f%% O2",
+               app->atmo_now.pressure_kpa, app->atmo_now.density_kg_m3,
+               app->atmo_now.oxygen_fraction * 100.0);
+
+        igSeparatorText("Weather");
+
+        /* Stored as a 0..1 fraction everywhere the physics uses it, but a
+         * slider labelled "sun %.0f%%" would print that raw 0..1 value
+         * (0.6 renders as "1%"), so scale to 0..100 just for display. */
+        float sun_pct = app->weather.sun_intensity * 100.0f;
+        igSetNextItemWidth(-1.0f);
+        if (igSliderFloat(ICON_FA_SUN "##sun", &sun_pct, 0.0f, 100.0f, "sun %.0f%%",
+                          ImGuiSliderFlags_AlwaysClamp))
+            app->weather.sun_intensity = sun_pct / 100.0f;
+        if (igIsItemHovered(0)) igSetTooltip0("Direct sun load on dark engine metal, and a nudge towards knock.");
+
+        float rain_pct = app->weather.rain_intensity * 100.0f;
+        igSetNextItemWidth(-1.0f);
+        if (igSliderFloat(ICON_FA_CLOUD_RAIN "##rain", &rain_pct, 0.0f, 100.0f, "rain %.0f%%",
+                          ImGuiSliderFlags_AlwaysClamp))
+            app->weather.rain_intensity = rain_pct / 100.0f;
+        if (igIsItemHovered(0))
+            igSetTooltip0("Cools the block hard. An exposed, unconnected intake facing up will flood in it.");
+
+        float snow_pct = app->weather.snow_intensity * 100.0f;
+        igSetNextItemWidth(-1.0f);
+        if (igSliderFloat(ICON_FA_SNOWFLAKE "##snow", &snow_pct, 0.0f, 100.0f, "snow %.0f%%",
+                          ImGuiSliderFlags_AlwaysClamp))
+            app->weather.snow_intensity = snow_pct / 100.0f;
+        if (igIsItemHovered(0)) igSetTooltip0("A milder cooling effect than rain -- the real bite is the cold air.");
+
+        igSetNextItemWidth(-1.0f);
+        igSliderFloat(ICON_FA_WIND "##wind", &app->weather.wind_speed_ms, 0.0f, 25.0f, "wind %.0f m/s",
+                     ImGuiSliderFlags_AlwaysClamp);
+        if (igIsItemHovered(0)) igSetTooltip0("Forced convection over the engine bay.");
+
+        igSeparatorText("Engine temperature");
+
+        ImVec4 tcol = app->block_temp_c < 0.0     ? ivrgb(0x6FB7FF)
+                   : app->block_temp_c < 70.0     ? ivrgb(THEME_YELLOW)
+                   : app->block_temp_c < 115.0    ? ivrgb(THEME_GREEN)
+                   : app->block_temp_c < 140.0    ? ivrgb(THEME_YELLOW)
+                                                   : ivrgb(THEME_RED);
+        igTextColored(tcol, "Block   %.0f C", app->block_temp_c);
+        igText("Heat out   %.0f W  (h = %.0f W/m2K)",
+               app->thermal_now.heat_out_watts, app->thermal_now.convection_coeff);
+        igText("Oil friction multiplier   %.2fx", app->friction_multiplier);
+
+        if (thermal_hard_start(app->block_temp_c))
+            igTextColored(ivrgb(THEME_RED), "%s",
+                          "Cold enough that starting will be a real fight: the oil is thick and cranking will be slow.");
+        else if (app->block_temp_c > 115.0)
+            igTextColored(ivrgb(THEME_YELLOW), "%s", "Running hot: heat rejection is falling behind combustion.");
+
+        if (app->hydrolocked)
+            igTextColored(ivrgb(THEME_RED), "%s", "HYDROLOCKED -- reset the simulation to clear it.");
+        else if (app->water_ingested > 0.05)
+            igTextColored(ivrgb(THEME_YELLOW), "Water ingestion risk: %.0f%%", app->water_ingested * 100.0);
+
+        if (app->thermal_history_count > 1) {
+            float ordered[THERMAL_HISTORY_LEN];
+            int n = app->thermal_history_count;
+            int start = (app->thermal_history_pos - n + THERMAL_HISTORY_LEN) % THERMAL_HISTORY_LEN;
+            float lo = 1e30f, hi = -1e30f;
+            for (int i = 0; i < n; i++) {
+                ordered[i] = app->thermal_history[(start + i) % THERMAL_HISTORY_LEN];
+                if (ordered[i] < lo) lo = ordered[i];
+                if (ordered[i] > hi) hi = ordered[i];
+            }
+            if (hi - lo < 5.0f) { float mid = (hi + lo) * 0.5f; lo = mid - 2.5f; hi = mid + 2.5f; }
+            igPlotLines_FloatPtr("##temphist", ordered, n, 0, "block temp, last minute (C)",
+                                 lo, hi, iv2(-1.0f, 90.0f), sizeof(float));
+        }
+    }
+    igEnd();
+}
+
+/* -------------------------------------------------------------- P-V plot */
+
 /* -------------------------------------------------------------- P-V plot */
 
 /* Linear-axis indicator diagram: the loop's shape is drawn once per frame
@@ -850,26 +965,16 @@ static void panel_sim_output(AppState *app)
                 igSameLine(0.0f, 30.0f);
 
                 igBeginGroup();
-                igSeparatorText("Ambient");
-                double temp_min = -20.0, temp_max = 50.0;
-                double sp_min = 85.0, sp_max = 108.0;
-                double hum_min = 0.0, hum_max = 100.0;
-                double alt_min = 0.0, alt_max = 5000.0;
-                igSetNextItemWidth(150.0f);
-                igSliderScalar("Temperature", ImGuiDataType_Double, &app->atmo.temperature_c,
-                               &temp_min, &temp_max, "%.0f C", 0);
-                igSetNextItemWidth(150.0f);
-                igSliderScalar("Sea level pressure", ImGuiDataType_Double, &app->atmo.sea_level_pressure_kpa,
-                               &sp_min, &sp_max, "%.1f kPa", 0);
-                igSetNextItemWidth(150.0f);
-                igSliderScalar("Humidity", ImGuiDataType_Double, &app->atmo.relative_humidity_pct,
-                               &hum_min, &hum_max, "%.0f %%", 0);
-                igSetNextItemWidth(150.0f);
-                igSliderScalar("Altitude", ImGuiDataType_Double, &app->atmo.altitude_m,
-                               &alt_min, &alt_max, "%.0f m", 0);
-                igText("Local: %.1f kPa, %.3f kg/m3, %.2f%% O2",
+                igSeparatorText("Conditions");
+                igText("Ambient      %.0f C, %.1f kPa, %.0f%% RH, %.0f m",
+                       app->atmo.temperature_c, app->atmo.sea_level_pressure_kpa,
+                       app->atmo.relative_humidity_pct, app->atmo.altitude_m);
+                igText("Local air    %.1f kPa, %.3f kg/m3, %.2f%% O2",
                        app->atmo_now.pressure_kpa, app->atmo_now.density_kg_m3,
                        app->atmo_now.oxygen_fraction * 100.0);
+                igText("Block temp   %.0f C", app->block_temp_c);
+                igText("Oil friction %.2fx", app->friction_multiplier);
+                igTextDisabled0("Set weather and altitude in the Environment panel.");
                 igEndGroup();
 
                 igSeparator();
@@ -934,7 +1039,43 @@ static void panel_sim_output(AppState *app)
                 }
             }
             if (igBeginTabItem(ICON_FA_TRIANGLE_EXCLAMATION "  Warnings", NULL, 0)) {
-                igTextColored(ivrgb(THEME_GREEN), "%s", "No warnings.");
+                int count = 0;
+
+                if (app->hydrolocked) {
+                    igTextColored(ivrgb(THEME_RED), "%s",
+                                  "Hydrolocked: rain got into an exposed, unconnected intake opening and "
+                                  "stalled the engine. Reset the simulation to clear it, and either seal that "
+                                  "intake, aim it away from straight up, or turn the rain off.");
+                    count++;
+                } else if (scene_intake_exposed_to_rain(&app->scene) && app->weather.rain_intensity > 0.05f) {
+                    igTextColored(ivrgb(THEME_YELLOW), "%s",
+                                  "An unconnected intake opening faces upward while it is raining: water "
+                                  "ingestion is accumulating.");
+                    count++;
+                }
+
+                if (app->combustion_ready && app->ignition_mode == IGN_SPARK && app->cycle.knock_integral >= 1.0) {
+                    igTextColored(ivrgb(THEME_RED), "Knocking: %s", app->cycle.note);
+                    count++;
+                }
+
+                if (thermal_hard_start(app->block_temp_c)) {
+                    igTextColored(ivrgb(THEME_YELLOW), "%s",
+                                  "Block is cold enough that the oil is thick: expect a slow, hard start.");
+                    count++;
+                }
+
+                if (app->block_temp_c > 130.0) {
+                    igTextColored(ivrgb(THEME_RED), "Overheating: block is at %.0f C.", app->block_temp_c);
+                    count++;
+                }
+
+                if (app->combustion_ready && !app->cycle.ignited) {
+                    igTextColored(ivrgb(THEME_YELLOW), "Not igniting: %s", app->cycle.note);
+                    count++;
+                }
+
+                if (count == 0) igTextColored(ivrgb(THEME_GREEN), "%s", "No warnings.");
                 igEndTabItem();
             }
             igEndTabBar();
@@ -1046,6 +1187,7 @@ void ui_draw(AppState *app)
 
     panel_part_library(app);
     panel_inspector(app);
+    panel_environment(app);
     panel_sim_output(app);
     panel_help(app);
     draw_about(app);

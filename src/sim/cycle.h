@@ -81,6 +81,12 @@ typedef struct CycleResult {
     double imep_net_kpa;
     double work_j;              /* net indicated work per cycle per cylinder */
 
+    /* Heat handed to the cylinder wall over one closed cycle (Woschni),
+     * Joules per cylinder. This is real heat that has to go somewhere --
+     * the thermal model sums it across the firing cylinders to find out
+     * how fast the block is actually being heated by combustion. */
+    double wall_heat_j;
+
     char   note[256];           /* the plain-language verdict */
 } CycleResult;
 

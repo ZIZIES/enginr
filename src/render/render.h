@@ -11,6 +11,7 @@
 #include "scene/viewcam.h"
 #include "scene/scene.h"
 #include "scene/gizmo.h"
+#include "sim/thermal.h"
 
 #define MESH_CACHE_SIZE 24
 
@@ -20,6 +21,12 @@ typedef struct MeshSlot {
     float k1, k2;      /* shape keys              */
     Mesh  mesh;
 } MeshSlot;
+
+#define RAIN_MAX_DROPS   400
+#define SNOW_MAX_FLAKES   250
+
+typedef struct RainDrop  { Vector3 pos; float speed; } RainDrop;
+typedef struct SnowFlake { Vector3 pos; float speed; float phase; } SnowFlake;
 
 typedef struct Renderer {
     RenderTexture2D target;
@@ -38,6 +45,15 @@ typedef struct Renderer {
     bool show_grid;
     bool show_axes;
     bool show_mounts;
+
+    /* Weather visuals: real per-particle state so rain and snow keep
+     * falling smoothly frame to frame instead of being redrawn from
+     * scratch each time -- the same reason the mesh cache above persists. */
+    RainDrop  rain[RAIN_MAX_DROPS];
+    SnowFlake snow[SNOW_MAX_FLAKES];
+    bool      weather_seeded;
+    float     snow_accum;        /* 0..1 build-up rendered as a ground layer */
+    float     shimmer_time;
 } Renderer;
 
 #define RENDER_MAX_FLASHES 16
@@ -66,6 +82,11 @@ typedef struct RenderInput {
 
     const CombustionFlash *flashes;
     int                    flash_count;
+
+    WeatherState weather;
+    float        ambient_temp_c;   /* lets snow melt away once it warms up */
+    float        block_temp_c;     /* drives the heat shimmer              */
+    float        dt_s;             /* advances rain/snow/shimmer this frame */
 } RenderInput;
 
 void renderer_init(Renderer *r);

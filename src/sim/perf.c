@@ -17,17 +17,18 @@ double perf_fmep_kpa(double peak_pressure_kpa, double mean_piston_speed)
 }
 
 void perf_compute(const CycleResult *c, const CycleInputs *in,
-                  int cylinders, PerfResult *out)
+                  int cylinders, double friction_mult, PerfResult *out)
 {
     memset(out, 0, sizeof(*out));
     if (cylinders < 1) cylinders = 1;
+    if (friction_mult < 1.0) friction_mult = 1.0;
 
     const double sp = 2.0 * in->stroke_mm * 0.001 * in->rpm / 60.0;
     const double vd_m3 = c->displacement_cc * 1e-6 * (double)cylinders;
     const double omega = in->rpm * 2.0 * ENGINR_PI / 60.0;
 
     out->imep_net_kpa = c->imep_net_kpa;
-    out->fmep_kpa     = perf_fmep_kpa(c->peak_p_kpa, sp);
+    out->fmep_kpa     = perf_fmep_kpa(c->peak_p_kpa, sp) * friction_mult;
     out->bmep_kpa     = out->imep_net_kpa - out->fmep_kpa;
 
     /* A four-stroke turns twice per power stroke, so the work per cycle is

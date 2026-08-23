@@ -350,3 +350,37 @@ const char *scene_link_text(const Scene *s, int index, char *buf, int buf_size)
     snprintf(buf, (size_t)buf_size, "%s  -  %s", s->parts[pi].name, pm.name);
     return buf;
 }
+
+bool scene_mount_is_free(const Scene *s, int part_index, int mount_def, int mount_copy)
+{
+    if (part_index < 0 || part_index >= s->count) return false;
+    unsigned uid = s->parts[part_index].uid;
+
+    for (int i = 0; i < s->count; i++) {
+        if (i == part_index) continue;
+        const PartLink *l = &s->parts[i].link;
+        if (l->parent_uid == uid && l->parent_mount_def == mount_def && l->parent_mount_copy == mount_copy)
+            return false;
+    }
+
+    const PartLink *own = &s->parts[part_index].link;
+    if (own->parent_uid != 0 && own->my_mount_def == mount_def && own->my_mount_copy == mount_copy)
+        return false;
+
+    return true;
+}
+
+bool scene_intake_exposed_to_rain(const Scene *s)
+{
+    for (int i = 0; i < s->count; i++) {
+        ResolvedMount ms[MAX_RESOLVED_MOUNTS];
+        int n = part_inst_mounts(&s->parts[i], ms, MAX_RESOLVED_MOUNTS);
+        for (int j = 0; j < n; j++) {
+            if (ms[j].type != MOUNT_INTAKE_PORT) continue;
+            if (!scene_mount_is_free(s, i, ms[j].def_index, ms[j].copy)) continue;
+            /* Facing more up than sideways is enough to catch falling rain. */
+            if (ms[j].dir.y > 0.45f) return true;
+        }
+    }
+    return false;
+}

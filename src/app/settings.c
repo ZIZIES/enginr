@@ -19,6 +19,7 @@ void settings_defaults(AppSettings *s)
     s->panel_part_library = true;
     s->panel_inspector    = true;
     s->panel_sim_output   = true;
+    s->panel_environment  = true;
     s->panel_help         = false;
     s->show_grid = true;
     s->show_axes = true;
@@ -67,6 +68,7 @@ bool settings_load(AppSettings *s)
     s->panel_part_library = json_bool(root, "panel_part_library", true);
     s->panel_inspector    = json_bool(root, "panel_inspector", true);
     s->panel_sim_output   = json_bool(root, "panel_sim_output", true);
+    s->panel_environment  = json_bool(root, "panel_environment", true);
     s->panel_help         = json_bool(root, "panel_help", false);
 
     s->show_grid = json_bool(root, "show_grid", true);
@@ -93,6 +95,7 @@ bool settings_save(const AppSettings *s)
     cJSON_AddBoolToObject(root, "panel_part_library", s->panel_part_library);
     cJSON_AddBoolToObject(root, "panel_inspector", s->panel_inspector);
     cJSON_AddBoolToObject(root, "panel_sim_output", s->panel_sim_output);
+    cJSON_AddBoolToObject(root, "panel_environment", s->panel_environment);
     cJSON_AddBoolToObject(root, "panel_help", s->panel_help);
     cJSON_AddBoolToObject(root, "show_grid", s->show_grid);
     cJSON_AddBoolToObject(root, "show_axes", s->show_axes);

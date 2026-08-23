@@ -8,6 +8,7 @@
 #include "sim/perf.h"
 #include "sim/fuel.h"
 #include "sim/atmosphere.h"
+#include "sim/thermal.h"
 
 #include "raymath.h"
 #include <stdio.h>
@@ -700,7 +701,7 @@ static void test_cycle_otto_plausible(void)
     check(cy.work_j > 0.0, "the closed cycle does net positive work on the piston");
 
     PerfResult pf;
-    perf_compute(&cy, &ci, 4, &pf);
+    perf_compute(&cy, &ci, 4, 1.0, &pf);
     check(pf.brake_power_kw > 5.0 && pf.brake_power_kw < 120.0,
           "brake power for a 1.6 litre four at 3000 rpm is plausible (%.1f kW)", pf.brake_power_kw);
     check(pf.bsfc_g_kwh > 150.0 && pf.bsfc_g_kwh < 500.0,
@@ -732,7 +733,7 @@ static void test_cycle_diesel_plausible(void)
           cy.compression_ratio);
 
     PerfResult pf;
-    perf_compute(&cy, &ci, 4, &pf);
+    perf_compute(&cy, &ci, 4, 1.0, &pf);
     check(pf.brake_power_kw > 0.0, "the diesel setup produces positive brake power (%.1f kW)", pf.brake_power_kw);
 }
 
@@ -749,13 +750,13 @@ static void test_fuel_switch_verify(void)
     CycleResult petrol;
     cycle_run(&ci, &petrol);
     PerfResult petrol_perf;
-    perf_compute(&petrol, &ci, 4, &petrol_perf);
+    perf_compute(&petrol, &ci, 4, 1.0, &petrol_perf);
 
     ci.fuel = fuel_index("jeta");
     CycleResult kero;
     cycle_run(&ci, &kero);
     PerfResult kero_perf;
-    perf_compute(&kero, &ci, 4, &kero_perf);
+    perf_compute(&kero, &ci, 4, 1.0, &kero_perf);
 
     check(petrol.ignited, "gasoline ignites on the unmodified spark setup");
     check(!kero.ignited, "Jet-A does not ignite on the same spark setup");
@@ -776,6 +777,244 @@ static void test_fuel_switch_verify(void)
     cycle_run(&ci, &kero_ci);
     check(kero_ci.ignited, "Jet-A ignites readily once the setup is compression ignition instead");
 }
+
+/* -------------------------------------------------------------- thermal */
+
+static void test_thermal_step(void)
+{
+    printf("thermal model\n");
+
+    /* An idling engine handing the block a steady kilowatt of waste heat,
+     * in otherwise still, mild air with no radiator fitted. */
+    ThermalInputs in = { 0 };
+    in.ambient_temp_c       = 20.0;
+    in.heat_in_watts        = 1000.0;
+    in.thermal_mass_j_per_c = 15000.0;   /* roughly a 30 kg engine at 500 J/kgK */
+    in.radiator_area_m2     = 0.0;
+    in.dt_s                 = 1.0;
+
+    double T = 20.0;
+    ThermalResult r;
+    for (int i = 0; i < 300; i++) thermal_step(&T, &in, &r);
+    check(T > 20.0, "steady heat input warms the block above ambient (%.1f C)", T);
+    check(T < 400.0, "it settles rather than running away (%.1f C)", T);
+
+    /* Warmed-up baseline to compare weather effects against. */
+    double baseline = T;
+
+    /* Test the cooling mechanism directly rather than a transient
+     * trajectory: whether wind's higher equilibrium temperature is above or
+     * below wherever the block currently happens to sit depends on how far
+     * through warming it already is, so "does the temperature drop in the
+     * next few seconds" is not a reliable question. Whether wind moves more
+     * heat out of the metal at a given temperature difference is. */
+    {
+        double t_still = baseline, t_wind = baseline;
+        ThermalInputs probe = in; probe.dt_s = 0.001;      /* near-zero step: read the rates, do not move T */
+        ThermalResult r_still, r_wind;
+        thermal_step(&t_still, &probe, &r_still);
+        probe.weather.wind_speed_ms = 15.0;
+        thermal_step(&t_wind, &probe, &r_wind);
+        check(r_wind.heat_out_watts > r_still.heat_out_watts,
+              "wind increases the rate heat leaves the block (%.0f W vs %.0f W still air)",
+              r_wind.heat_out_watts, r_still.heat_out_watts);
+    }
+
+    /* Rain should cool it a great deal harder than wind does, and this one
+     * really can be read off a short trajectory: rain's equilibrium is so
+     * far below anywhere the block plausibly sits that it is decreasing no
+     * matter which side of it we start on. */
+    double Train = baseline;
+    ThermalInputs rain_in = in;
+    rain_in.weather.rain_intensity = 1.0;
+    for (int i = 0; i < 60; i++) thermal_step(&Train, &rain_in, &r);
+    check(Train < baseline, "rain cools a warm block in under a minute (%.1f C vs %.1f C baseline)", Train, baseline);
+
+    /* Sun should warm even a stone-cold, switched-off engine. */
+    double Tsun = 15.0;
+    ThermalInputs sun_in = { 0 };
+    sun_in.ambient_temp_c       = 15.0;
+    sun_in.thermal_mass_j_per_c = 15000.0;
+    sun_in.dt_s                 = 1.0;
+    sun_in.weather.sun_intensity = 1.0;
+    for (int i = 0; i < 600; i++) thermal_step(&Tsun, &sun_in, &r);
+    check(Tsun > 15.0, "direct sun warms the block even with the engine off (%.1f C)", Tsun);
+
+    /* A radiator gives it more area to shed heat through, so the same heat
+     * load should settle at a lower steady temperature. */
+    double Tnorad = 20.0, Trad = 20.0;
+    ThermalInputs rad_in = in;
+    rad_in.radiator_area_m2 = 0.5;
+    for (int i = 0; i < 300; i++) { thermal_step(&Tnorad, &in, &r); thermal_step(&Trad, &rad_in, &r); }
+    check(Trad < Tnorad, "fitting a radiator settles at a lower temperature (%.1f C vs %.1f C)", Trad, Tnorad);
+}
+
+static void test_friction_multiplier(void)
+{
+    printf("oil viscosity / friction multiplier\n");
+    check_near((float)thermal_friction_multiplier(90.0), 1.0f, 0.01f, "fully warmed oil is the 1.0x reference");
+    check_near((float)thermal_friction_multiplier(120.0), 1.0f, 0.01f, "hotter than reference does not go below 1.0x");
+
+    double at_freezing = thermal_friction_multiplier(0.0);
+    double at_20 = thermal_friction_multiplier(20.0);
+    check(at_freezing > at_20, "colder oil is thicker (%.2fx at 0C vs %.2fx at 20C)", at_freezing, at_20);
+    check(at_freezing < 2.0, "still mild right at freezing (%.2fx)", at_freezing);
+
+    double at_neg20 = thermal_friction_multiplier(-20.0);
+    check(at_neg20 > at_freezing * 1.5, "friction climbs steeply below freezing (%.2fx at -20C)", at_neg20);
+
+    check(!thermal_hard_start(0.0), "freezing alone is not yet a hard start");
+    check(!thermal_hard_start(-10.0), "-10 C is cold but still not flagged as a hard start");
+    check(thermal_hard_start(-25.0), "well below freezing is flagged as a hard start");
+
+    /* The multiplier has to actually reach perf_compute and matter. */
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    CycleResult cy;
+    cycle_run(&ci, &cy);
+
+    PerfResult warm, cold;
+    perf_compute(&cy, &ci, 4, thermal_friction_multiplier(90.0), &warm);
+    perf_compute(&cy, &ci, 4, thermal_friction_multiplier(-20.0), &cold);
+    check(cold.fmep_kpa > warm.fmep_kpa, "cold oil raises FMEP (%.0f kPa vs %.0f kPa warm)", cold.fmep_kpa, warm.fmep_kpa);
+    check(cold.brake_power_kw < warm.brake_power_kw,
+          "cold oil costs real brake power (%.1f kW vs %.1f kW warm)", cold.brake_power_kw, warm.brake_power_kw);
+}
+
+/* ------------------------------------------------------- water ingestion */
+
+static void test_water_ingestion_detection(void)
+{
+    printf("water ingestion geometry\n");
+
+    Scene s;
+    scene_init(&s);
+
+    /* A bare air filter's local +Z ("Outlet") is horizontal by default; a
+     * -90 deg roll about X carries it to world +Y, pointing the whole
+     * intake straight at the sky. Its outlet is the open, unconnected end
+     * of the tract, so this should register as exposed. */
+    int af = scene_add(&s, part_def_index("air_filter"), (Vector3){ 0, 20, 0 });
+    s.parts[af].rot = (Vector3){ -90.0f, 0.0f, 0.0f };
+    check(scene_intake_exposed_to_rain(&s), "a skyward, unconnected air filter inlet is exposed to rain");
+
+    /* Left at its default orientation the same mount points horizontally
+     * and should not be flagged. */
+    scene_clear(&s);
+    af = scene_add(&s, part_def_index("air_filter"), (Vector3){ 0, 20, 0 });
+    check(!scene_intake_exposed_to_rain(&s), "the same inlet at its default, horizontal orientation is not exposed");
+
+    /* A throttle body rolled the same way points its (still open) Inlet
+     * socket at the sky -- exposed on its own. */
+    scene_clear(&s);
+    int tb = scene_add(&s, part_def_index("throttle_body"), (Vector3){ 0, 20, 0 });
+    s.parts[tb].rot = (Vector3){ 90.0f, 0.0f, 0.0f };
+    check(scene_intake_exposed_to_rain(&s), "a bare throttle body with its inlet rolled skyward is exposed");
+
+    /* Snap an air filter onto that inlet: the joint seals the one opening
+     * that faced up, and the throttle body's other end (now the only
+     * unconnected intake mount left) faces straight down instead. The
+     * whole assembly should no longer read as exposed -- connectivity, not
+     * just "does an intake-typed mount exist somewhere", is what matters. */
+    PartInstance filt;
+    part_inst_init(&filt, part_def_index("air_filter"));
+    filt.pos = s.parts[tb].pos;
+    SnapResult sr = scene_find_snap(&s, &filt, -1, 1.0e6f);
+    check(sr.found && sr.type == MOUNT_INTAKE_PORT, "the air filter finds the throttle body's inlet");
+    filt.pos = Vector3Add(filt.pos, sr.offset);
+    int fi = scene_add_instance(&s, &filt);
+    scene_link(&s, fi, &sr);
+    scene_resolve_links(&s);
+
+    check(!scene_mount_is_free(&s, tb, sr.target_def, sr.target_copy),
+          "the throttle body's inlet mount is no longer free once something is snapped onto it");
+    check(!scene_mount_is_free(&s, fi, sr.my_def, sr.my_copy),
+          "the air filter's own outlet mount is no longer free once it is attached");
+    check(!scene_intake_exposed_to_rain(&s),
+          "sealing the exposed opening with a mated part removes the exposure, even though an intake mount still exists");
+}
+
+/* ----------------------------------------------------- M5 verify criteria */
+
+static void test_ambient_temp_raises_power(void)
+{
+    printf("verify: dropping ambient temperature raises power\n");
+
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    ci.t_intake_k = 293.15;      /* 20 C */
+    CycleResult hot_cycle;
+    cycle_run(&ci, &hot_cycle);
+    PerfResult hot;
+    perf_compute(&hot_cycle, &ci, 4, 1.0, &hot);
+
+    ci.t_intake_k = 263.15;      /* 20 C dropped by 30 C -> -10 C */
+    CycleResult cold_cycle;
+    cycle_run(&ci, &cold_cycle);
+    PerfResult cold;
+    perf_compute(&cold_cycle, &ci, 4, 1.0, &cold);
+
+    check(cold.brake_power_kw > hot.brake_power_kw,
+          "30 C cooler intake air raises brake power (%.2f kW -> %.2f kW)",
+          hot.brake_power_kw, cold.brake_power_kw);
+    check((cold.brake_power_kw - hot.brake_power_kw) / hot.brake_power_kw > 0.03,
+          "the rise is measurable, not rounding noise (+%.1f%%)",
+          100.0 * (cold.brake_power_kw - hot.brake_power_kw) / hot.brake_power_kw);
+
+    /* And through the full atmosphere model, not just a raw Kelvin poke. */
+    AtmosphereState atmo;
+    atmosphere_defaults(&atmo);
+    atmo.temperature_c = 20.0;
+    AtmosphereResult a20;
+    atmosphere_compute(&atmo, &a20);
+
+    atmo.temperature_c = -10.0;
+    AtmosphereResult am10;
+    atmosphere_compute(&atmo, &am10);
+
+    check(am10.density_kg_m3 > a20.density_kg_m3,
+          "the atmosphere model itself gives colder air a higher density (%.3f vs %.3f kg/m3)",
+          am10.density_kg_m3, a20.density_kg_m3);
+}
+
+static void test_rain_changes_block_temperature_curve(void)
+{
+    printf("verify: rain changes the block temperature curve\n");
+
+    ThermalInputs base = { 0 };
+    base.ambient_temp_c       = 25.0;
+    base.heat_in_watts        = 3000.0;
+    base.thermal_mass_j_per_c = 20000.0;
+    base.dt_s                 = 1.0;
+
+    double t_dry = 25.0, t_rain = 25.0;
+    ThermalInputs rain = base;
+    rain.weather.rain_intensity = 1.0;
+
+    float dry_curve[300], rain_curve[300];
+    ThermalResult r;
+    for (int i = 0; i < 300; i++) {
+        thermal_step(&t_dry, &base, &r);
+        thermal_step(&t_rain, &rain, &r);
+        dry_curve[i] = (float)t_dry;
+        rain_curve[i] = (float)t_rain;
+    }
+
+    check(fabs(dry_curve[299] - rain_curve[299]) > 10.0f,
+          "after five minutes the dry and rained-on curves have clearly diverged (%.1f C vs %.1f C)",
+          dry_curve[299], rain_curve[299]);
+    check(rain_curve[299] < dry_curve[299], "rain leaves the block measurably cooler");
+
+    /* It is a genuine curve change, not just a different endpoint: the
+     * rate of change itself should differ partway through too. */
+    float dry_slope = dry_curve[60] - dry_curve[30];
+    float rain_slope = rain_curve[60] - rain_curve[30];
+    check(fabs(dry_slope - rain_slope) > 0.5f,
+          "the warming rate itself changes under rain, not just the final value (%.2f vs %.2f C over 30s)",
+          dry_slope, rain_slope);
+}
+
+/* ------------------------------------------------------------------ main */
 
 /* ------------------------------------------------------------------ main */
 
@@ -801,6 +1040,11 @@ int selftest_run(void)
     test_cycle_otto_plausible();
     test_cycle_diesel_plausible();
     test_fuel_switch_verify();
+    test_thermal_step();
+    test_friction_multiplier();
+    test_water_ingestion_detection();
+    test_ambient_temp_raises_power();
+    test_rain_changes_block_temperature_curve();
 
     printf("----------------\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail;

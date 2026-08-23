@@ -39,6 +39,17 @@ void app_init(AppState *app)
     app->volumetric_efficiency   = 0.85f;
     app->spark_advance_deg       = 16.0f;
     atmosphere_defaults(&app->atmo);
+    app->weather.sun_intensity  = 0.0f;
+    app->weather.rain_intensity = 0.0f;
+    app->weather.snow_intensity = 0.0f;
+    app->weather.wind_speed_ms  = 0.0f;
+    app->block_temp_c           = app->atmo.temperature_c;
+    app->friction_multiplier    = thermal_friction_multiplier(app->block_temp_c);
+    app->water_ingested         = 0.0;
+    app->hydrolocked            = false;
+    app->thermal_history_count  = 0;
+    app->thermal_history_pos    = 0;
+    app->thermal_history_accum  = 0.0;
     app->combustion_ready        = false;
     app_update_combustion(app);
 
@@ -83,6 +94,16 @@ void app_sim_reset(AppState *app)
     app->sim_time    = 0.0;
     app->crank_angle = 0.0;
     app->step_request = false;
+    /* A reset is a cold restart: the block cools back to ambient and any
+     * hydrolock is cleared, the same way you would not expect a stalled,
+     * flooded engine to still be flooded after walking away and starting
+     * fresh. */
+    app->block_temp_c   = app->atmo.temperature_c;
+    app->water_ingested = 0.0;
+    app->hydrolocked    = false;
+    app->thermal_history_count = 0;
+    app->thermal_history_pos   = 0;
+    app->thermal_history_accum = 0.0;
     app_status(app, "Simulation reset");
 }
 
@@ -201,15 +222,95 @@ void app_update_combustion(AppState *app)
     ci->p_exhaust_kpa   = app->atmo_now.pressure_kpa;
     ci->oxygen_fraction = app->atmo_now.oxygen_fraction;
 
-    /* Chamber wall temperature is set mostly by the cooling system, not by
-     * the outside air; a fixed running-temperature baseline stands in until
-     * the M5 cooling model computes it from what the engine is actually
-     * doing. */
-    ci->t_wall_k = 393.15;
+    /* Chamber wall temperature really is the block's own temperature: a
+     * hot, sun-baked, poorly-cooled engine loses less heat from the charge
+     * to its walls each cycle, which is exactly the mechanism behind heat
+     * making an engine more knock-prone. Uses last frame's block
+     * temperature -- block temperature moves over seconds, combustion
+     * recalculates every frame, so the one-frame lag is invisible. */
+    ci->t_wall_k = app->block_temp_c + 273.15;
 
     cycle_run(ci, &app->cycle);
-    perf_compute(&app->cycle, ci, em->piston_count, &app->perf);
+    app->friction_multiplier = thermal_friction_multiplier(app->block_temp_c);
+    perf_compute(&app->cycle, ci, em->piston_count, app->friction_multiplier, &app->perf);
     app->combustion_ready = true;
+}
+
+void app_update_thermal(AppState *app, float dt_s)
+{
+    if (dt_s > 0.25f) dt_s = 0.25f;      /* never let a stall fake a jump */
+
+    /* Heat the cycle model actually computed handing to the walls, plus
+     * friction heat that never became useful work -- both real numbers
+     * from this frame's combustion solve, not a separate guess. */
+    double heat_in_watts = 0.0;
+    if (app->sim_state == SIM_RUNNING && app->combustion_ready && app->cycle.ignited) {
+        double cycles_per_sec = (double)app->rpm / 120.0;   /* one power stroke per two revs */
+        double wall_watts = app->cycle.wall_heat_j * cycles_per_sec * (double)app->engine.piston_count;
+        double friction_watts = (app->perf.indicated_power_kw - app->perf.brake_power_kw) * 1000.0;
+        if (friction_watts < 0.0) friction_watts = 0.0;
+        heat_in_watts = wall_watts + friction_watts;
+    }
+
+    /* A real radiator, if one is fitted, sets how much surface area is
+     * actually rejecting heat -- the same "size it and see" relationship
+     * the part's own description promises. More rows work the same
+     * frontal area harder. */
+    double radiator_area_m2 = 0.0;
+    int rad_def = part_def_index("radiator");
+    for (int i = 0; i < app->scene.count; i++) {
+        if (app->scene.parts[i].def != rad_def) continue;
+        double w_mm = part_inst_param_by_key(&app->scene.parts[i], "width", 420.0f);
+        double h_mm = part_inst_param_by_key(&app->scene.parts[i], "height", 340.0f);
+        double rows = part_inst_param_by_key(&app->scene.parts[i], "rows", 2.0f);
+        double area = (w_mm * 0.001) * (h_mm * 0.001);
+        radiator_area_m2 += area * (1.0 + 0.15 * (rows - 1.0));
+    }
+
+    /* The engine's own metal is what is actually heating and cooling;
+     * ~500 J/(kg K) is a reasonable blend of the aluminium and iron/steel
+     * most of these parts are made from. */
+    double total_mass_kg = 0.0;
+    for (int i = 0; i < app->scene.count; i++) total_mass_kg += part_inst_mass(&app->scene.parts[i]);
+    double thermal_mass = (total_mass_kg > 0.5 ? total_mass_kg : 8.0) * 500.0;
+
+    ThermalInputs ti = { 0 };
+    ti.ambient_temp_c        = app->atmo.temperature_c;
+    ti.weather               = app->weather;
+    ti.heat_in_watts         = heat_in_watts;
+    ti.thermal_mass_j_per_c  = thermal_mass;
+    ti.radiator_area_m2      = radiator_area_m2;
+    ti.dt_s                  = (double)dt_s;
+
+    thermal_step(&app->block_temp_c, &ti, &app->thermal_now);
+
+    /* Sample a handful of times a second into the rolling history buffer. */
+    app->thermal_history_accum += (double)dt_s;
+    if (app->thermal_history_accum >= 0.25) {
+        app->thermal_history_accum = 0.0;
+        app->thermal_history[app->thermal_history_pos] = (float)app->block_temp_c;
+        app->thermal_history_pos = (app->thermal_history_pos + 1) % THERMAL_HISTORY_LEN;
+        if (app->thermal_history_count < THERMAL_HISTORY_LEN) app->thermal_history_count++;
+    }
+
+    /* Water ingestion: an exposed, unconnected intake opening facing up
+     * into real rain slowly floods the cylinder. Give the user a handful
+     * of seconds of hard rain to notice and react before it actually
+     * hydrolocks, rather than an instant, surprise failure. */
+    bool exposed = (app->weather.rain_intensity > 0.15f) &&
+                   scene_intake_exposed_to_rain(&app->scene);
+    if (app->sim_state == SIM_RUNNING && exposed && !app->hydrolocked) {
+        app->water_ingested += (double)app->weather.rain_intensity * (double)dt_s * 0.15;
+        if (app->water_ingested >= 1.0) {
+            app->water_ingested = 1.0;
+            app->hydrolocked = true;
+            app_sim_pause(app);
+            app_status(app, "Hydrolocked: rain got into an exposed intake and stalled the engine");
+        }
+    } else if (!exposed) {
+        app->water_ingested -= (double)dt_s * 0.05;
+        if (app->water_ingested < 0.0) app->water_ingested = 0.0;
+    }
 }
 
 /* Where the flash should sit for a given piston: a little above the wrist
@@ -465,6 +566,7 @@ void app_frame(AppState *app)
     engine_build(&app->scene, &app->engine);
     engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
     app_update_combustion(app);
+    app_update_thermal(app, GetFrameTime());
     app_update_flashes(app);
 
     /* 4. Render the scene offscreen at real device resolution so it stays
@@ -486,6 +588,10 @@ void app_frame(AppState *app)
     in.snap_valid = app->snap_valid;
     in.flashes    = app->flashes;
     in.flash_count= app->flash_count;
+    in.weather        = app->weather;
+    in.ambient_temp_c = (float)app->atmo.temperature_c;
+    in.block_temp_c   = (float)app->block_temp_c;
+    in.dt_s           = GetFrameTime();
     renderer_draw(&app->renderer, &in);
 
     /* 5. Composite: scene underneath, ImGui on top. */

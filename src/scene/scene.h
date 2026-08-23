@@ -81,4 +81,17 @@ void scene_resolve_links(Scene *s);
 /* Human readable description of what `index` is attached to, or NULL. */
 const char *scene_link_text(const Scene *s, int index, char *buf, int buf_size);
 
+/* True when this exact mount point (one row of one part's catalogue mounts,
+ * one copy of it) is not serving either side of any joint in the scene --
+ * neither someone else's parent mount nor this part's own attachment point.
+ * A dangling mount is the actual open end of whatever tract it belongs to:
+ * an unconnected intake port is where outside air (or rain) really gets
+ * in, unlike every other intake port along the way, which mates to the
+ * next part in the tract and is sealed. */
+bool scene_mount_is_free(const Scene *s, int part_index, int mount_def, int mount_copy);
+
+/* True when some unconnected intake opening in the build faces generally
+ * upward -- exposed to whatever is falling on the engine from above. */
+bool scene_intake_exposed_to_rain(const Scene *s);
+
 #endif

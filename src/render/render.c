@@ -257,6 +257,114 @@ static Model build_grid_model(void)
     return LoadModelFromMesh(mesh);
 }
 
+/* ------------------------------------------------------------- weather */
+
+#define WEATHER_SPAN     22.0f   /* half-width of the region drops fall through, world units */
+#define WEATHER_TOP      30.0f
+#define WEATHER_GROUND    0.0f
+
+static float rand01(void) { return (float)GetRandomValue(0, 10000) / 10000.0f; }
+
+static void seed_weather(Renderer *r)
+{
+    for (int i = 0; i < RAIN_MAX_DROPS; i++) {
+        RainDrop *d = &r->rain[i];
+        d->pos   = (Vector3){ (rand01() * 2.0f - 1.0f) * WEATHER_SPAN,
+                              rand01() * WEATHER_TOP,
+                              (rand01() * 2.0f - 1.0f) * WEATHER_SPAN };
+        d->speed = 22.0f + rand01() * 10.0f;
+    }
+    for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+        SnowFlake *f = &r->snow[i];
+        f->pos   = (Vector3){ (rand01() * 2.0f - 1.0f) * WEATHER_SPAN,
+                              rand01() * WEATHER_TOP,
+                              (rand01() * 2.0f - 1.0f) * WEATHER_SPAN };
+        f->speed = 2.0f + rand01() * 1.5f;
+        f->phase = rand01() * 6.2832f;
+    }
+    r->weather_seeded = true;
+}
+
+static const Color RAIN_COLOR = { 170, 200, 230, 140 };
+static const Color SNOW_COLOR = { 255, 255, 255, 235 };
+
+static void update_draw_rain(Renderer *r, float intensity, float dt)
+{
+    if (intensity <= 0.01f) return;
+    int active = (int)(intensity * (float)RAIN_MAX_DROPS);
+
+    for (int i = 0; i < active; i++) {
+        RainDrop *d = &r->rain[i];
+        d->pos.y -= d->speed * dt;
+        if (d->pos.y < WEATHER_GROUND) {
+            d->pos.y = WEATHER_TOP;
+            d->pos.x = (rand01() * 2.0f - 1.0f) * WEATHER_SPAN;
+            d->pos.z = (rand01() * 2.0f - 1.0f) * WEATHER_SPAN;
+        }
+        Vector3 tail = { d->pos.x, d->pos.y + d->speed * 0.05f, d->pos.z };
+        DrawLine3D(d->pos, tail, RAIN_COLOR);
+    }
+}
+
+static void update_draw_snow(Renderer *r, float intensity, float dt)
+{
+    if (intensity <= 0.01f) return;
+    int active = (int)(intensity * (float)SNOW_MAX_FLAKES);
+
+    for (int i = 0; i < active; i++) {
+        SnowFlake *f = &r->snow[i];
+        f->phase += dt * 1.2f;
+        f->pos.y -= f->speed * dt;
+        f->pos.x += sinf(f->phase) * dt * 0.6f;
+        if (f->pos.y < WEATHER_GROUND) {
+            f->pos.y = WEATHER_TOP;
+            f->pos.x = (rand01() * 2.0f - 1.0f) * WEATHER_SPAN;
+            f->pos.z = (rand01() * 2.0f - 1.0f) * WEATHER_SPAN;
+        }
+        DrawSphere(f->pos, 0.32f, SNOW_COLOR);
+    }
+}
+
+/* A flat, near-zero-height cylinder reads as a filled disc from above --
+ * good enough for a snow layer without modelling actual drift geometry. */
+static void draw_snow_accum(float amount)
+{
+    if (amount < 0.01f) return;
+    float radius = 6.0f + 16.0f * sqrtf(amount);
+    Color c = { 250, 250, 255, (unsigned char)(160.0f * amount) };
+    DrawCylinder((Vector3){ 0.0f, 0.015f, 0.0f }, radius, radius, 0.03f, 28, c);
+}
+
+/* Heat shimmer: not a real screen-space refraction (this renderer has no
+ * post-process pass to sample), but a stack of soft, slowly rippling,
+ * barely-there blobs rising off the hottest part of the build. Intensity
+ * and height both come straight from block temperature. */
+static void draw_heat_shimmer(BoundingBox bounds, float block_temp_c, float time)
+{
+    float t = clampf((block_temp_c - 60.0f) / 90.0f, 0.0f, 1.0f);
+    if (t < 0.02f) return;
+
+    Vector3 c = { (bounds.min.x + bounds.max.x) * 0.5f, bounds.max.y, (bounds.min.z + bounds.max.z) * 0.5f };
+    float spread = fmaxf(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z) * 0.5f;
+    if (spread < 2.0f) spread = 2.0f;
+
+    const int layers = 5;
+    for (int i = 0; i < layers; i++) {
+        float phase = time * (1.3f + 0.2f * (float)i) + (float)i * 1.7f;
+        float rise  = fmodf(time * 0.6f + (float)i * 0.37f, 1.0f);
+        Vector3 p = {
+            c.x + sinf(phase) * spread * 0.3f,
+            c.y + rise * (2.0f + 3.0f * t),
+            c.z + cosf(phase * 0.8f) * spread * 0.3f
+        };
+        float wobble = sinf(phase * 2.0f) * 0.15f;
+        unsigned char a = (unsigned char)(28.0f * t * (1.0f - rise));
+        Color glow = { 255, 235, 210, a };
+        DrawSphere(p, (0.35f + wobble + 0.4f) * (0.6f + 0.4f * t), glow);
+    }
+}
+
+
 /* --------------------------------------------------------------- setup */
 
 void renderer_init(Renderer *r)
@@ -274,6 +382,8 @@ void renderer_init(Renderer *r)
 
     r->mat = LoadMaterialDefault();
     r->mat.shader = r->lit;
+
+    seed_weather(r);
 
     r->unit_cube   = GenMeshCube(1.0f, 1.0f, 1.0f);
     r->unit_cyl    = GenMeshCylinder(1.0f, 1.0f, 28);
@@ -508,6 +618,17 @@ void renderer_draw(Renderer *r, const RenderInput *in)
             }
             if (r->show_axes) draw_axes();
 
+            /* Snow accumulation grows while it is snowing and melts back
+             * once things warm up -- driven by the same ambient/block
+             * temperatures the thermal model already tracks, not a timer
+             * of its own. */
+            {
+                float melt = (in->ambient_temp_c > 0.5f || in->block_temp_c > 40.0f) ? 0.06f : 0.0f;
+                r->snow_accum += in->weather.snow_intensity * in->dt_s * 0.02f - melt * in->dt_s;
+                r->snow_accum = clampf(r->snow_accum, 0.0f, 1.0f);
+            }
+            draw_snow_accum(r->snow_accum);
+
             SetShaderValue(r->lit, r->loc_view_pos, vp, SHADER_UNIFORM_VEC3);
 
             const Scene *sc = in->scene;
@@ -533,6 +654,11 @@ void renderer_draw(Renderer *r, const RenderInput *in)
                 DrawSphere(in->snap.point, 0.55f, SNAP_COL);
                 DrawSphereWires(in->snap.point, 0.95f, 8, 10, SNAP_COL);
             }
+
+            update_draw_rain(r, in->weather.rain_intensity, in->dt_s);
+            update_draw_snow(r, in->weather.snow_intensity, in->dt_s);
+            r->shimmer_time += in->dt_s;
+            draw_heat_shimmer(scene_bounds(sc), in->block_temp_c, r->shimmer_time);
 
             if (in->gizmo) gizmo_draw(in->gizmo, sc, cam, in->mode);
         EndMode3D();

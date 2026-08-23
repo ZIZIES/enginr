@@ -25,9 +25,11 @@ typedef struct PerfResult {
     double thermal_efficiency;    /* work out over heat in           */
 } PerfResult;
 
-/* `cylinders` is how many complete cylinders are firing. */
+/* `cylinders` is how many complete cylinders are firing. `friction_mult`
+ * scales FMEP -- 1.0 at normal operating temperature, higher when the oil
+ * is still cold and thick (see thermal_friction_multiplier()). */
 void perf_compute(const CycleResult *c, const CycleInputs *in,
-                  int cylinders, PerfResult *out);
+                  int cylinders, double friction_mult, PerfResult *out);
 
 /* Chen and Flynn style friction estimate, in kPa. */
 double perf_fmep_kpa(double peak_pressure_kpa, double mean_piston_speed);

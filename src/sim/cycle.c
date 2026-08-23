@@ -263,6 +263,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         double x_m = (v_m3 - vc_cc * 1e-6) / area_m2;
         double a_surf = 2.0 * area_m2 + ENGINR_PI * bore_m * (x_m + clearance_h_m);
         double dq_wall = h * a_surf * (t - in->t_wall_k) * dt_s;
+        if (dq_wall > 0.0) out->wall_heat_j += dq_wall;
 
         double dp = -g * (p / v_m3) * dv_m3 * (ENGINR_PI / 180.0) * dtheta
                   + (g - 1.0) / v_m3 * (dq_burn - dq_wall);

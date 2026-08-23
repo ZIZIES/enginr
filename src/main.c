@@ -39,6 +39,11 @@ typedef struct CliOptions {
     float       ambient_kpa;
     float       humidity;
     float       altitude_m;
+    float       rain;
+    float       snow;
+    float       sun;
+    float       wind;
+    float       run_seconds;   /* advance the thermal/water model this many seconds before reporting */
 } CliOptions;
 
 static void print_help(void)
@@ -65,6 +70,12 @@ static void print_help(void)
 "  enginr --ambient-kpa <n>        sea-level barometric pressure, kPa\n"
 "  enginr --humidity <pct>         relative humidity, 0..100\n"
 "  enginr --altitude <m>           engine altitude, metres\n"
+"  enginr --rain <0..1>            rain intensity\n"
+"  enginr --snow <0..1>            snow intensity\n"
+"  enginr --sun <0..1>             direct sun intensity\n"
+"  enginr --wind <m/s>              wind speed over the engine bay\n"
+"  enginr --run-seconds <n>         (--report only) step the thermal model this\n"
+"                                   many seconds before printing, at --rpm if given\n"
 "\n"
 "fuels:\n");
     for (int i = 0; i < fuel_count(); i++)
@@ -90,6 +101,11 @@ static CliOptions parse_args(int argc, char **argv)
     o.ambient_kpa = -1.0f;
     o.humidity = -1.0f;
     o.altitude_m = -1e9f;
+    o.rain = -1.0f;
+    o.snow = -1.0f;
+    o.sun  = -1.0f;
+    o.wind = -1.0f;
+    o.run_seconds = 0.0f;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -111,6 +127,11 @@ static CliOptions parse_args(int argc, char **argv)
         else if (strcmp(a, "--ambient-kpa") == 0 && i + 1 < argc) o.ambient_kpa = (float)atof(argv[++i]);
         else if (strcmp(a, "--humidity") == 0 && i + 1 < argc)    o.humidity = (float)atof(argv[++i]);
         else if (strcmp(a, "--altitude") == 0 && i + 1 < argc)    o.altitude_m = (float)atof(argv[++i]);
+        else if (strcmp(a, "--rain") == 0 && i + 1 < argc)        o.rain = (float)atof(argv[++i]);
+        else if (strcmp(a, "--snow") == 0 && i + 1 < argc)        o.snow = (float)atof(argv[++i]);
+        else if (strcmp(a, "--sun") == 0 && i + 1 < argc)         o.sun = (float)atof(argv[++i]);
+        else if (strcmp(a, "--wind") == 0 && i + 1 < argc)        o.wind = (float)atof(argv[++i]);
+        else if (strcmp(a, "--run-seconds") == 0 && i + 1 < argc) o.run_seconds = (float)atof(argv[++i]);
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) o.help = true;
         else TraceLog(LOG_WARNING, "unrecognised option: %s", a);
     }
@@ -167,6 +188,10 @@ static void apply_combustion_options(AppState *app, const CliOptions *o)
     if (o->ambient_kpa > 0.0f) app->atmo.sea_level_pressure_kpa = o->ambient_kpa;
     if (o->humidity >= 0.0f)   app->atmo.relative_humidity_pct = o->humidity;
     if (o->altitude_m > -1e8f) app->atmo.altitude_m = o->altitude_m;
+    if (o->rain >= 0.0f) app->weather.rain_intensity = o->rain;
+    if (o->snow >= 0.0f) app->weather.snow_intensity = o->snow;
+    if (o->sun  >= 0.0f) app->weather.sun_intensity  = o->sun;
+    if (o->wind >= 0.0f) app->weather.wind_speed_ms  = o->wind;
 }
 
 /* --------------------------------------------------------------- report */
@@ -247,6 +272,22 @@ static void report(AppState *app, const CliOptions *o)
     printf("  air density     %.3f kg/m3\n", app->atmo_now.density_kg_m3);
     printf("  oxygen fraction %.4f  (dry air is 0.2095)\n", app->atmo_now.oxygen_fraction);
 
+    printf("\nWeather\n");
+    printf("  sun %.0f%%  rain %.0f%%  snow %.0f%%  wind %.1f m/s\n",
+           app->weather.sun_intensity * 100.0f, app->weather.rain_intensity * 100.0f,
+           app->weather.snow_intensity * 100.0f, app->weather.wind_speed_ms);
+
+    printf("\nThermal\n");
+    printf("  block temperature  %.1f C\n", app->block_temp_c);
+    printf("  heat rejected      %.0f W  (h = %.0f W/m2K)\n",
+           app->thermal_now.heat_out_watts, app->thermal_now.convection_coeff);
+    printf("  oil friction mult. %.2fx%s\n", app->friction_multiplier,
+           thermal_hard_start(app->block_temp_c) ? "  (HARD START)" : "");
+    printf("  water ingested     %.0f%%%s\n", app->water_ingested * 100.0,
+           app->hydrolocked ? "  (HYDROLOCKED)" : "");
+    if (scene_intake_exposed_to_rain(&app->scene))
+        printf("  note               an unconnected intake opening faces upward, exposed to rain\n");
+
     printf("\nCombustion  (%s, %s, lambda %.2f, VE %.2f, rpm %.0f)\n",
            f->name, app->ignition_mode == IGN_SPARK ? "spark ignition" : "compression ignition",
            app->lambda, app->volumetric_efficiency, app->cycle_in.rpm);
@@ -302,9 +343,25 @@ int main(int argc, char **argv)
         app.rpm                    = (opt.rpm >= 0.0f) ? opt.rpm : 3000.0f;
         atmosphere_defaults(&app.atmo);
         apply_combustion_options(&app, &opt);
+        app.block_temp_c = app.atmo.temperature_c;
 
         engine_build(&app.scene, &app.engine);
         app_update_combustion(&app);
+
+        if (opt.run_seconds > 0.0f) {
+            /* Step the coupled combustion/thermal loop the same way a real
+             * frame would, just without a window: rebuild the pose is not
+             * needed since crank angle does not affect the thermal balance,
+             * but recomputing combustion each step keeps wall heat and
+             * friction current as the block warms. */
+            app.sim_state = SIM_RUNNING;
+            const float dt = 0.1f;
+            for (float t = 0.0f; t < opt.run_seconds; t += dt) {
+                app_update_combustion(&app);
+                app_update_thermal(&app, dt);
+            }
+            app_update_combustion(&app);
+        }
 
         report(&app, &opt);
         return 0;

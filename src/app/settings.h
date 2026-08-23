@@ -15,6 +15,7 @@ typedef struct AppSettings {
     bool panel_part_library;
     bool panel_inspector;
     bool panel_sim_output;
+    bool panel_environment;
     bool panel_help;
 
     bool show_grid;

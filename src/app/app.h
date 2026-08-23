@@ -17,10 +17,14 @@
 #include "sim/cycle.h"
 #include "sim/perf.h"
 #include "sim/atmosphere.h"
+#include "sim/thermal.h"
 
 /* How close two mount points have to be, in scene units, before they lock
  * together. Roughly 2.5 cm, which is a comfortable grab at working zoom. */
 #define SNAP_RADIUS 2.5f
+
+/* A rolling minute of block temperature, sampled a few times a second. */
+#define THERMAL_HISTORY_LEN 240
 
 typedef enum SimState {
     SIM_STOPPED = 0,
@@ -78,6 +82,29 @@ typedef struct AppState {
     CombustionFlash flashes[ENGINE_MAX_CYL];
     int             flash_count;
 
+    /* Environment ---------------------------------------------------------
+     * Weather feeds the thermal model, which feeds combustion (chamber wall
+     * temperature) and friction (oil viscosity) right back -- this is the
+     * loop that makes "drop the temperature 30 degrees" or "turn on rain"
+     * actually change what the engine does, not just redraw a sky box. */
+    WeatherState  weather;
+    double        block_temp_c;      /* persists across frames, real time  */
+    ThermalResult thermal_now;
+    double        friction_multiplier;
+
+    /* Water ingestion: grows while an exposed, unconnected intake opening
+     * faces up into falling rain, and latches a stall once it tops out --
+     * a real, if simple, failure state rather than only a warning. */
+    double water_ingested;           /* 0 (dry) .. 1 (hydrolocked)          */
+    bool   hydrolocked;
+
+    /* So the Environment panel can show the curve actually bending when the
+     * weather changes rather than just a single instantaneous number. */
+    float  thermal_history[THERMAL_HISTORY_LEN];
+    int    thermal_history_count;
+    int    thermal_history_pos;
+    double thermal_history_accum;
+
     /* Viewport (central dock node) in window pixels ------------------- */
     Rectangle viewport;
     bool      viewport_hovered;
@@ -125,6 +152,13 @@ void app_update_combustion(AppState *app);
  * result and where the pistons actually are right now. Call after
  * app_update_combustion() and engine_apply_pose(). */
 void app_update_flashes(AppState *app);
+
+/* Advances the block temperature by one real-time step from the heat the
+ * cycle and friction models just computed, folds in the weather, and
+ * checks for water ingestion. Call once a frame, after app_update_combustion
+ * so this frame's heat input is available, and before the next frame reuses
+ * block_temp_c as the cycle's wall temperature. */
+void app_update_thermal(AppState *app, float dt_s);
 
 void app_set_view_mode(AppState *app, ViewMode mode);
 void app_frame_selection(AppState *app);
