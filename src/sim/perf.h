@@ -1,0 +1,35 @@
+/* perf.h -- from one cylinder's pressure trace to what the engine delivers.
+ *
+ * Indicated work is the area inside the pressure/volume loop: what the gas
+ * does on the piston. Some of it never reaches the flywheel, because the
+ * engine has to drag its own pistons, rings and bearings around. That loss
+ * is expressed as a friction mean effective pressure and subtracted, which
+ * is why a big engine idling makes no useful torque at all.
+ */
+#ifndef ENGINR_PERF_H
+#define ENGINR_PERF_H
+
+#include "sim/cycle.h"
+
+typedef struct PerfResult {
+    double imep_net_kpa;
+    double fmep_kpa;
+    double bmep_kpa;
+
+    double indicated_torque_nm, indicated_power_kw;
+    double friction_torque_nm;
+    double brake_torque_nm, brake_power_kw;
+
+    double air_flow_kg_h, fuel_flow_kg_h;
+    double bsfc_g_kwh;            /* fuel burnt per unit of work out */
+    double thermal_efficiency;    /* work out over heat in           */
+} PerfResult;
+
+/* `cylinders` is how many complete cylinders are firing. */
+void perf_compute(const CycleResult *c, const CycleInputs *in,
+                  int cylinders, PerfResult *out);
+
+/* Chen and Flynn style friction estimate, in kPa. */
+double perf_fmep_kpa(double peak_pressure_kpa, double mean_piston_speed);
+
+#endif

@@ -40,6 +40,19 @@ typedef struct Renderer {
     bool show_mounts;
 } Renderer;
 
+#define RENDER_MAX_FLASHES 16
+
+/* A combustion event to draw this frame: a glowing burst at a cylinder's
+ * chamber. `strength` already encodes how far into its burn that cylinder
+ * is (rising then falling as the flame front crosses the chamber), so the
+ * renderer just has to draw a blob that size -- it does not need to know
+ * anything about combustion timing itself. */
+typedef struct CombustionFlash {
+    Vector3 pos;
+    float   strength;    /* 0..1, peaks mid-burn                */
+    Color   color;       /* driven by peak cylinder pressure     */
+} CombustionFlash;
+
 /* Everything the viewport needs to know for one frame. */
 typedef struct RenderInput {
     const Scene   *scene;
@@ -50,6 +63,9 @@ typedef struct RenderInput {
     const PartInstance *ghost;   /* part being dragged, NULL when idle */
     SnapResult          snap;
     bool                snap_valid;
+
+    const CombustionFlash *flashes;
+    int                    flash_count;
 } RenderInput;
 
 void renderer_init(Renderer *r);

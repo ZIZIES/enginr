@@ -4,6 +4,10 @@
 #include "scene/scene.h"
 #include "app/undo.h"
 #include "sim/engine.h"
+#include "sim/cycle.h"
+#include "sim/perf.h"
+#include "sim/fuel.h"
+#include "sim/atmosphere.h"
 
 #include "raymath.h"
 #include <stdio.h>
@@ -460,6 +464,321 @@ static void test_picking(void)
     check(scene_pick(&s, miss) == -1, "a ray well above everything picks nothing");
 }
 
+/* ---------------------------------------------------------------- fuel */
+
+static void test_fuel_table(void)
+{
+    printf("fuel table\n");
+    int n = fuel_count();
+    check(n >= 6, "at least six fuels in the table (got %d)", n);
+
+    const FuelInfo *gas   = fuel_at(fuel_index("gasoline"));
+    const FuelInfo *jeta  = fuel_at(fuel_index("jeta"));
+    const FuelInfo *dies  = fuel_at(fuel_index("diesel"));
+    const FuelInfo *meth  = fuel_at(fuel_index("methanol"));
+    check(gas && jeta && dies && meth, "the named fuels are all in the table");
+    if (!gas || !jeta || !dies || !meth) return;
+
+    check(gas->rvp_kpa > jeta->rvp_kpa * 20.0,
+          "gasoline is far more volatile than Jet-A (%.1f vs %.1f kPa)", gas->rvp_kpa, jeta->rvp_kpa);
+    check(dies->cetane > gas->octane_ron == false || dies->cetane > 40.0,
+          "diesel has a real cetane number (%.0f)", dies->cetane);
+    check(dies->cetane > gas->cetane, "diesel ignites on compression far more easily than gasoline");
+    check(gas->octane_ron > dies->octane_ron, "gasoline resists knock far better than diesel");
+    check(meth->lhv_mj_kg < gas->lhv_mj_kg, "methanol carries less energy per kg than gasoline");
+    check(meth->stoich_afr < gas->stoich_afr, "methanol needs much less air per kg of fuel");
+    check(meth->heat_of_vap_kj_kg > gas->heat_of_vap_kj_kg * 2.0,
+          "methanol cools the incoming charge far more than gasoline");
+
+    for (int i = 0; i < n; i++) {
+        const FuelInfo *f = fuel_at(i);
+        check(f->lhv_mj_kg > 0.0 && f->stoich_afr > 0.0 && f->density_kg_m3 > 0.0,
+              "%s has sane physical properties", f->name);
+    }
+
+    double ign_hi = fuel_spark_ignitability(gas, 293.15);
+    double ign_lo = fuel_spark_ignitability(jeta, 293.15);
+    check(ign_hi > 0.5, "gasoline lights easily from a spark at room temperature (%.2f)", ign_hi);
+    check(ign_lo < 0.15, "Jet-A barely lights from a spark at room temperature (%.2f)", ign_lo);
+
+    double ign_hot = fuel_spark_ignitability(jeta, 373.15);
+    check(ign_hot > ign_lo, "warming Jet-A improves its spark ignitability (%.2f vs %.2f)", ign_hot, ign_lo);
+}
+
+/* ----------------------------------------------------------- atmosphere */
+
+static void test_atmosphere(void)
+{
+    printf("atmosphere\n");
+    AtmosphereState st;
+    atmosphere_defaults(&st);
+    st.relative_humidity_pct = 0.0;
+
+    AtmosphereResult r;
+    atmosphere_compute(&st, &r);
+    check_near((float)r.pressure_kpa, 101.325f, 0.05f, "sea level, dry air, 0 m: pressure matches input");
+    check_near((float)r.oxygen_fraction, 0.20946f, 0.0005f, "dry air oxygen fraction is the standard 20.9%%");
+    check(r.density_kg_m3 > 1.0 && r.density_kg_m3 < 1.5, "sea level air density is plausible (%.3f kg/m3)", r.density_kg_m3);
+
+    AtmosphereState high = st;
+    high.altitude_m = 3000.0;
+    AtmosphereResult rh;
+    atmosphere_compute(&high, &rh);
+    check(rh.pressure_kpa < r.pressure_kpa * 0.8, "3000 m of altitude drops pressure sharply (%.1f vs %.1f kPa)",
+          rh.pressure_kpa, r.pressure_kpa);
+    check(rh.density_kg_m3 < r.density_kg_m3, "thinner air at altitude is less dense");
+
+    AtmosphereState humid = st;
+    humid.relative_humidity_pct = 90.0;
+    AtmosphereResult rw;
+    atmosphere_compute(&humid, &rw);
+    check(rw.oxygen_fraction < r.oxygen_fraction,
+          "humid air carries a lower oxygen fraction (%.4f vs %.4f)", rw.oxygen_fraction, r.oxygen_fraction);
+
+    AtmosphereState hot = st;
+    hot.temperature_c = 40.0;
+    AtmosphereResult rhot;
+    atmosphere_compute(&hot, &rhot);
+    check(rhot.density_kg_m3 < r.density_kg_m3, "hot air is less dense than cool air at the same pressure");
+}
+
+/* ---------------------------------------------------- combustion cycle */
+
+/* A representative naturally aspirated SI setup: 82x78 (1648cc/4), a 9.2:1
+ * compression ratio, gasoline, stoichiometric, moderate load. Mirrors the
+ * inline four preset closely enough to double as a build sanity check. */
+static void base_cycle_inputs(CycleInputs *ci)
+{
+    memset(ci, 0, sizeof(*ci));
+    ci->bore_mm      = 82.0;
+    ci->stroke_mm    = 78.0;
+    ci->rod_mm       = 137.0;
+    ci->clearance_cc = 50.3;      /* -> about 9.2:1 on this bore/stroke */
+    ci->fuel         = fuel_index("gasoline");
+    ci->ignition     = IGN_SPARK;
+    ci->lambda       = 1.0;
+    ci->ve           = 0.85;
+    ci->rpm          = 3000.0;
+    ci->spark_advance_deg = 22.0;
+    ci->p_intake_kpa = 101.325;
+    ci->t_intake_k   = 293.15;
+    ci->p_exhaust_kpa= 101.325;
+    ci->t_wall_k     = 393.15;
+    ci->oxygen_fraction = 0.20946;
+}
+
+static void test_compression_ratio_geometry(void)
+{
+    printf("compression ratio from geometry\n");
+
+    Scene s;
+    scene_init(&s);
+    int block = scene_add(&s, part_def_index("cylinder_block"), (Vector3){ 0, 12, 0 });
+    part_inst_set_param(&s.parts[block], part_inst_param_index(&s.parts[block], "cyl"), 1.0f);
+    part_inst_set_param(&s.parts[block], part_inst_param_index(&s.parts[block], "deck"), 220.0f);
+
+    ResolvedMount bm[MAX_RESOLVED_MOUNTS];
+    part_inst_mounts(&s.parts[block], bm, MAX_RESOLVED_MOUNTS);
+
+    int crank = scene_add(&s, part_def_index("crankshaft"), s.parts[block].pos);
+    part_inst_set_param(&s.parts[crank], part_inst_param_index(&s.parts[crank], "throws"), 1.0f);
+    part_inst_set_param(&s.parts[crank], part_inst_param_index(&s.parts[crank], "stroke"), 70.0f);
+    {
+        SnapResult sr = scene_find_snap(&s, &s.parts[crank], crank, 1.0e6f);
+        check(sr.found, "crank finds the block's main bearing");
+        if (sr.found) { s.parts[crank].pos = Vector3Add(s.parts[crank].pos, sr.offset); scene_link(&s, crank, &sr); }
+    }
+    scene_resolve_links(&s);
+
+    int rod = -1, pist = -1;
+    {
+        PartInstance r; part_inst_init(&r, part_def_index("conrod"));
+        r.pos = s.parts[crank].pos;
+        SnapResult sr = scene_find_snap(&s, &r, -1, 1.0e6f);
+        check(sr.found, "rod finds the crank journal");
+        if (sr.found) r.pos = Vector3Add(r.pos, sr.offset);
+        rod = scene_add_instance(&s, &r);
+        if (sr.found) scene_link(&s, rod, &sr);
+    }
+    {
+        PartInstance p; part_inst_init(&p, part_def_index("piston"));
+        p.pos = s.parts[rod].pos;
+        SnapResult sr = scene_find_snap(&s, &p, -1, 1.0e6f);
+        check(sr.found, "piston finds the rod's small end");
+        if (sr.found) p.pos = Vector3Add(p.pos, sr.offset);
+        pist = scene_add_instance(&s, &p);
+        if (sr.found) scene_link(&s, pist, &sr);
+    }
+    scene_resolve_links(&s);
+
+    int gasket = scene_add(&s, part_def_index("head_gasket"), s.parts[block].pos);
+    part_inst_set_param(&s.parts[gasket], part_inst_param_index(&s.parts[gasket], "cyl"), 1.0f);
+    {
+        SnapResult sr = scene_find_snap(&s, &s.parts[gasket], gasket, 1.0e6f);
+        check(sr.found, "gasket finds the block deck");
+        if (sr.found) { s.parts[gasket].pos = Vector3Add(s.parts[gasket].pos, sr.offset); scene_link(&s, gasket, &sr); }
+    }
+    scene_resolve_links(&s);
+
+    int head = scene_add(&s, part_def_index("cylinder_head"), s.parts[block].pos);
+    part_inst_set_param(&s.parts[head], part_inst_param_index(&s.parts[head], "cyl"), 1.0f);
+    part_inst_set_param(&s.parts[head], part_inst_param_index(&s.parts[head], "chamber"), 40.0f);
+    {
+        SnapResult sr = scene_find_snap(&s, &s.parts[head], head, 1.0e6f);
+        check(sr.found, "head finds the gasket");
+        if (sr.found) { s.parts[head].pos = Vector3Add(s.parts[head].pos, sr.offset); scene_link(&s, head, &sr); }
+    }
+    scene_resolve_links(&s);
+
+    /* Deck height is set with 20 mm to spare above the piston at TDC (the
+     * same convention the presets use, just with headroom left over instead
+     * of used up entirely), so a modest stroke increase eats into that
+     * headroom rather than driving the piston into the head -- a real
+     * interference condition the model correctly refuses to pretend still
+     * has a sane compression ratio, but not what this test is checking. */
+    double rod_mm = 130.0, comp_h_mm = 32.0, stroke0 = 70.0;
+    part_inst_set_param(&s.parts[rod], part_inst_param_index(&s.parts[rod], "length"), (float)rod_mm);
+    part_inst_set_param(&s.parts[pist], part_inst_param_index(&s.parts[pist], "comp_h"), (float)comp_h_mm);
+    double deck_mm = stroke0 * 0.5 + rod_mm + comp_h_mm + 20.0;
+    part_inst_set_param(&s.parts[block], part_inst_param_index(&s.parts[block], "deck"), (float)deck_mm);
+
+    EngineModel em;
+    engine_build(&s, &em);
+    check(em.runnable, "the built assembly is a complete, runnable engine");
+    check(em.has_head, "the engine model sees the cylinder head");
+    check_near((float)em.deck_clearance_mm, 20.0f, 0.1f, "deck clearance matches the 20 mm of headroom left");
+
+    double cr0 = em.compression_ratio;
+    /* This test deliberately leaves generous deck headroom so the stroke can
+     * be scaled up without the piston hitting the head, which pulls the
+     * ratio well below a realistic build's -- test_cycle_otto_plausible()
+     * below checks realistic magnitudes with the zero-deck-clearance
+     * convention the presets actually use. Here the only thing that matters
+     * is a sane, finite starting point to change from. */
+    check(cr0 > 2.0 && cr0 < 20.0, "baseline compression ratio is a sane finite number (%.2f:1)", cr0);
+
+    /* Scale the stroke up by 14 mm (well inside the 20 mm of headroom).
+     * Deck, rod and comp_h stay put, so the extra throw radius eats
+     * directly into the deck clearance and the swept volume grows -- both
+     * push compression ratio up. */
+    double stroke1 = 84.0;
+    part_inst_set_param(&s.parts[crank], part_inst_param_index(&s.parts[crank], "stroke"), (float)stroke1);
+    engine_build(&s, &em);
+    double cr1 = em.compression_ratio;
+
+    check(em.deck_clearance_mm > 5.0, "the piston still clears the head after the stroke change (%.1f mm)",
+          em.deck_clearance_mm);
+    check(fabs(cr1 - cr0) > 0.3, "compression ratio changes when the stroke is scaled (%.2f:1 -> %.2f:1)", cr0, cr1);
+    check(cr1 > cr0, "a longer stroke raises compression ratio here, as the geometry dictates");
+
+    /* And it is not just reading the block's own (unrelated) parameters --
+     * shrinking the chamber volume should raise it further still. */
+    part_inst_set_param(&s.parts[head], part_inst_param_index(&s.parts[head], "chamber"), 25.0f);
+    engine_build(&s, &em);
+    double cr2 = em.compression_ratio;
+    check(cr2 > cr1, "shrinking the combustion chamber raises compression ratio further (%.2f:1 -> %.2f:1)", cr1, cr2);
+}
+
+static void test_cycle_otto_plausible(void)
+{
+    printf("Otto cycle plausibility\n");
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+
+    CycleResult cy;
+    cycle_run(&ci, &cy);
+
+    check(cy.ignited, "gasoline lights from a spark at normal conditions");
+    check_near((float)cy.compression_ratio, 9.2f, 0.15f, "compression ratio matches the clearance volume chosen");
+    check(cy.peak_p_kpa > 2500.0 && cy.peak_p_kpa < 12000.0,
+          "peak cylinder pressure is in a plausible range (%.0f kPa)", cy.peak_p_kpa);
+    check(cy.peak_p_deg > 0.0 && cy.peak_p_deg < 40.0,
+          "peak pressure lands shortly after top dead centre (%.0f deg)", cy.peak_p_deg);
+    check(cy.peak_t_k > 1800.0 && cy.peak_t_k < 3500.0,
+          "peak gas temperature is a plausible flame temperature (%.0f K)", cy.peak_t_k);
+    check(cy.imep_net_kpa > 300.0, "net IMEP is positive and substantial (%.0f kPa)", cy.imep_net_kpa);
+    check(cy.work_j > 0.0, "the closed cycle does net positive work on the piston");
+
+    PerfResult pf;
+    perf_compute(&cy, &ci, 4, &pf);
+    check(pf.brake_power_kw > 5.0 && pf.brake_power_kw < 120.0,
+          "brake power for a 1.6 litre four at 3000 rpm is plausible (%.1f kW)", pf.brake_power_kw);
+    check(pf.bsfc_g_kwh > 150.0 && pf.bsfc_g_kwh < 500.0,
+          "BSFC is in a plausible range for a spark ignition engine (%.0f g/kWh)", pf.bsfc_g_kwh);
+    check(pf.thermal_efficiency > 0.15 && pf.thermal_efficiency < 0.50,
+          "thermal efficiency is plausible for a spark ignition engine (%.1f%%)", pf.thermal_efficiency * 100.0);
+    check(pf.fmep_kpa > 0.0 && pf.fmep_kpa < pf.imep_net_kpa,
+          "friction takes a real bite out of indicated work without swallowing all of it");
+}
+
+static void test_cycle_diesel_plausible(void)
+{
+    printf("Diesel cycle plausibility\n");
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    ci.ignition     = IGN_COMPRESSION;
+    ci.fuel         = fuel_index("diesel");
+    ci.clearance_cc = 24.0;         /* -> roughly 18:1, a real diesel ratio */
+    ci.lambda       = 1.4;          /* diesels run lean overall              */
+    ci.spark_advance_deg = 12.0;    /* injection timing, BTDC                */
+
+    CycleResult cy;
+    cycle_run(&ci, &cy);
+
+    check(cy.ignited, "diesel autoignites under proper compression");
+    check(cy.ignition_delay_deg > 0.0 && cy.ignition_delay_deg < 60.0,
+          "ignition delay is a real, bounded number of crank degrees (%.1f deg)", cy.ignition_delay_deg);
+    check(cy.compression_ratio > 15.0, "the diesel setup actually has diesel-appropriate compression (%.1f:1)",
+          cy.compression_ratio);
+
+    PerfResult pf;
+    perf_compute(&cy, &ci, 4, &pf);
+    check(pf.brake_power_kw > 0.0, "the diesel setup produces positive brake power (%.1f kW)", pf.brake_power_kw);
+}
+
+/* Encodes the M4 verify line directly: switching from gasoline to Jet-A on
+ * an unmodified spark-ignition setup must get meaningfully worse, and say
+ * why in plain language rather than silently producing a smaller number. */
+static void test_fuel_switch_verify(void)
+{
+    printf("fuel switch: gasoline -> Jet-A on a spark-ignition setup\n");
+
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    ci.fuel = fuel_index("gasoline");
+    CycleResult petrol;
+    cycle_run(&ci, &petrol);
+    PerfResult petrol_perf;
+    perf_compute(&petrol, &ci, 4, &petrol_perf);
+
+    ci.fuel = fuel_index("jeta");
+    CycleResult kero;
+    cycle_run(&ci, &kero);
+    PerfResult kero_perf;
+    perf_compute(&kero, &ci, 4, &kero_perf);
+
+    check(petrol.ignited, "gasoline ignites on the unmodified spark setup");
+    check(!kero.ignited, "Jet-A does not ignite on the same spark setup");
+    check(kero_perf.brake_power_kw < petrol_perf.brake_power_kw - 5.0,
+          "switching to Jet-A is meaningfully worse: %.1f kW vs %.1f kW on gasoline",
+          kero_perf.brake_power_kw, petrol_perf.brake_power_kw);
+    check(kero.note[0] != '\0', "the result comes with an explanation, not just a smaller number");
+    check(strstr(kero.note, "vapour") != NULL || strstr(kero.note, "spark") != NULL,
+          "the explanation actually talks about why (vapour pressure / spark): \"%s\"", kero.note);
+
+    /* The honest fix the note itself suggests: switch to compression
+     * ignition and Jet-A works about as well as diesel, because it is a
+     * kerosene: low volatility, but perfectly happy to autoignite. */
+    ci.ignition = IGN_COMPRESSION;
+    ci.clearance_cc = 24.0;
+    ci.spark_advance_deg = 12.0;
+    CycleResult kero_ci;
+    cycle_run(&ci, &kero_ci);
+    check(kero_ci.ignited, "Jet-A ignites readily once the setup is compression ignition instead");
+}
+
+/* ------------------------------------------------------------------ main */
+
 /* ------------------------------------------------------------------ main */
 
 int selftest_run(void)
@@ -476,6 +795,12 @@ int selftest_run(void)
     test_picking();
     test_kinematics();
     test_engine_pose();
+    test_fuel_table();
+    test_atmosphere();
+    test_compression_ratio_geometry();
+    test_cycle_otto_plausible();
+    test_cycle_diesel_plausible();
+    test_fuel_switch_verify();
 
     printf("----------------\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail;

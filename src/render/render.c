@@ -419,6 +419,40 @@ static void draw_part(Renderer *r, const PartInstance *p, unsigned char alpha, b
     }
 }
 
+/* A handful of fixed directions, reused for every flash so the burst reads
+ * as a consistent starburst rather than a random sparkle each frame. */
+static const Vector3 FLASH_SPARK_DIRS[8] = {
+    {  1.0f,  0.35f,  0.0f  }, { -1.0f,  0.35f,  0.0f  },
+    {  0.0f,  0.35f,  1.0f  }, {  0.0f,  0.35f, -1.0f  },
+    {  0.7f,  0.55f,  0.7f  }, { -0.7f,  0.55f,  0.7f  },
+    {  0.7f,  0.55f, -0.7f  }, { -0.7f,  0.55f, -0.7f  },
+};
+
+/* Combustion flash: a soft glow (two nested translucent spheres standing in
+ * for a bloom, since raylib has no post-process glow here) plus a few
+ * sparks thrown outward, all sized and coloured by how hard this cylinder
+ * is firing right now. */
+static void draw_combustion_flash(Vector3 pos, float strength, Color color)
+{
+    if (strength < 0.02f) return;
+    strength = clampf(strength, 0.0f, 1.0f);
+
+    float core_r = 0.35f + 0.9f * strength;
+    Color halo = color; halo.a = (unsigned char)(70.0f * strength);
+    Color core = color; core.a = (unsigned char)(200.0f * strength);
+    Color hot  = WHITE;  hot.a  = (unsigned char)(220.0f * strength);
+
+    DrawSphere(pos, core_r * 1.8f, halo);
+    DrawSphere(pos, core_r, core);
+    DrawSphere(pos, core_r * 0.4f, hot);
+
+    for (int i = 0; i < 8; i++) {
+        Vector3 tip = Vector3Add(pos, Vector3Scale(FLASH_SPARK_DIRS[i], core_r * (1.6f + 1.4f * strength)));
+        Color spark = color; spark.a = (unsigned char)(160.0f * strength);
+        DrawLine3D(pos, tip, spark);
+    }
+}
+
 static void draw_mount_markers(const PartInstance *p, float size, bool bright)
 {
     ResolvedMount ms[MAX_RESOLVED_MOUNTS];
@@ -486,6 +520,9 @@ void renderer_draw(Renderer *r, const RenderInput *in)
                 DrawBoundingBox(part_inst_bounds(&sc->parts[i]), SELECT_COL);
                 if (r->show_mounts) draw_mount_markers(&sc->parts[i], 0.28f, true);
             }
+
+            for (int i = 0; i < in->flash_count && i < RENDER_MAX_FLASHES; i++)
+                draw_combustion_flash(in->flashes[i].pos, in->flashes[i].strength, in->flashes[i].color);
 
             /* Part being dragged in from the library. */
             if (in->ghost) {

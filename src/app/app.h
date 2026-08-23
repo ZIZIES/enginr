@@ -14,6 +14,9 @@
 #include "scene/gizmo.h"
 #include "render/render.h"
 #include "sim/engine.h"
+#include "sim/cycle.h"
+#include "sim/perf.h"
+#include "sim/atmosphere.h"
 
 /* How close two mount points have to be, in scene units, before they lock
  * together. Roughly 2.5 cm, which is a comfortable grab at working zoom. */
@@ -43,6 +46,37 @@ typedef struct AppState {
     float    rpm;
     float    step_degrees;     /* how far one Step advances the crank */
     EngineModel engine;
+
+    /* Combustion + operating point --------------------------------------
+     * The thermodynamic cycle is solved for one representative cylinder
+     * (the first with both a rod and a piston) and its indicated work is
+     * multiplied out by the firing cylinder count -- exactly what a real
+     * single-zone engine model does, since every cylinder runs the same
+     * cycle. `combustion_ready` is false while there is nothing to solve
+     * (no crank, or no complete cylinder), so the UI can say why instead
+     * of showing stale numbers. */
+    int    fuel_index;
+    IgnitionMode ignition_mode;
+    float  lambda;                  /* 1 = chemically correct mixture      */
+    float  volumetric_efficiency;   /* 0..1.2, how well the cylinder fills */
+    float  spark_advance_deg;       /* before firing TDC (or injection, for CI) */
+    AtmosphereState  atmo;          /* full weather model arrives in M5; the
+                                      * combustion cycle already needs real
+                                      * intake conditions, so it consumes
+                                      * this from day one instead of a fudge
+                                      * factor. */
+    AtmosphereResult atmo_now;
+
+    CycleInputs  cycle_in;
+    CycleResult  cycle;
+    PerfResult   perf;
+    bool         combustion_ready;
+
+    /* Recomputed alongside the cycle each frame: a glowing burst per firing
+     * cylinder, positioned at its piston and sized by how far into its own
+     * burn it currently is. */
+    CombustionFlash flashes[ENGINE_MAX_CYL];
+    int             flash_count;
 
     /* Viewport (central dock node) in window pixels ------------------- */
     Rectangle viewport;
@@ -82,6 +116,15 @@ void app_duplicate_selection(AppState *app);
 void app_undo(AppState *app);
 void app_redo(AppState *app);
 void app_commit(AppState *app, const char *label);
+
+/* Solves the thermodynamic cycle for the current assembly, fuel and
+ * operating point. Cheap enough to call once a frame. */
+void app_update_combustion(AppState *app);
+
+/* Positions and sizes this frame's combustion flashes from the cycle
+ * result and where the pistons actually are right now. Call after
+ * app_update_combustion() and engine_apply_pose(). */
+void app_update_flashes(AppState *app);
 
 void app_set_view_mode(AppState *app, ViewMode mode);
 void app_frame_selection(AppState *app);

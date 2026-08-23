@@ -18,6 +18,7 @@ typedef struct CylinderModel {
     int    throw_index;       /* which crank journal it hangs off */
     int    rod_index;         /* scene index, -1 when missing     */
     int    piston_index;
+    double firing_deg;        /* crank angle of its power stroke, 0 .. 720 */
     SliderCrank kin;
 } CylinderModel;
 
@@ -32,10 +33,22 @@ typedef struct EngineModel {
     int    throw_count;
     CylinderModel cyl[ENGINE_MAX_CYL];
     int    cyl_count;         /* cylinders with a rod attached */
+    int    piston_count;      /* cylinders with a rod AND a piston -- the ones that actually fire */
 
     double stroke_mm, bore_mm, rod_mm;
     double displacement_cc;
     double rod_ratio;
+
+    /* Compression ratio, worked out from what is actually bolted together
+     * rather than typed in: chamber + gasket + deck clearance - piston dome. */
+    bool   has_head;
+    double chamber_cc;
+    double gasket_cc;
+    double deck_cc;
+    double crown_cc;
+    double clearance_cc;
+    double deck_clearance_mm;   /* piston crown to deck at top dead centre */
+    double compression_ratio;
 
     char   note[192];         /* why it is not runnable, when it is not */
 } EngineModel;
@@ -50,7 +63,7 @@ void engine_build(const Scene *s, EngineModel *m);
  * because the parts are jointed. */
 void engine_apply_pose(Scene *s, const EngineModel *m, double crank_deg);
 
-/* Firing order as crank angles over the full 720 degree four-stroke cycle. */
-void engine_firing_angles(const EngineModel *m, double *out_deg, int *out_count);
+/* Cylinders with a rod, in firing order. Returns how many were written. */
+int engine_firing_order(const EngineModel *m, int *out_cyl, double *out_deg, int max);
 
 #endif

@@ -3,6 +3,7 @@
 #include "app/presets.h"
 #include "rlImGui.h"
 #include "raymath.h"
+#include "sim/fuel.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,6 +31,16 @@ void app_init(AppState *app)
     app->rpm          = 1000.0f;
     app->step_degrees = 10.0f;
     engine_build(&app->scene, &app->engine);
+
+    app->fuel_index              = fuel_index("gasoline");
+    if (app->fuel_index < 0) app->fuel_index = 0;
+    app->ignition_mode           = IGN_SPARK;
+    app->lambda                  = 1.0f;
+    app->volumetric_efficiency   = 0.85f;
+    app->spark_advance_deg       = 16.0f;
+    atmosphere_defaults(&app->atmo);
+    app->combustion_ready        = false;
+    app_update_combustion(app);
 
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
@@ -154,6 +165,99 @@ void app_frame_selection(AppState *app)
         viewcam_frame(&app->cam, scene_selection_bounds(&app->scene));
     else
         viewcam_frame(&app->cam, scene_bounds(&app->scene));
+}
+
+void app_update_combustion(AppState *app)
+{
+    const EngineModel *em = &app->engine;
+
+    if (!em->has_crank || em->piston_count == 0) {
+        app->combustion_ready = false;
+        return;
+    }
+
+    atmosphere_compute(&app->atmo, &app->atmo_now);
+
+    CycleInputs *ci = &app->cycle_in;
+    memset(ci, 0, sizeof(*ci));
+    ci->bore_mm       = em->bore_mm;
+    ci->stroke_mm     = em->stroke_mm;
+    ci->rod_mm        = em->rod_mm;
+    ci->clearance_cc  = em->clearance_cc;
+
+    ci->fuel      = app->fuel_index;
+    ci->ignition  = app->ignition_mode;
+    ci->lambda    = (double)app->lambda;
+    ci->ve        = (double)app->volumetric_efficiency;
+
+    /* The cycle model divides by rpm in several places (burn duration,
+     * ignition delay); a stationary engine still has to resolve to some
+     * cycle, so treat anything below cranking speed as cranking speed. */
+    ci->rpm = (app->rpm > 200.0f) ? (double)app->rpm : 200.0;
+    ci->spark_advance_deg = (double)app->spark_advance_deg;
+
+    ci->p_intake_kpa    = app->atmo_now.pressure_kpa;
+    ci->t_intake_k      = app->atmo_now.temperature_k;
+    ci->p_exhaust_kpa   = app->atmo_now.pressure_kpa;
+    ci->oxygen_fraction = app->atmo_now.oxygen_fraction;
+
+    /* Chamber wall temperature is set mostly by the cooling system, not by
+     * the outside air; a fixed running-temperature baseline stands in until
+     * the M5 cooling model computes it from what the engine is actually
+     * doing. */
+    ci->t_wall_k = 393.15;
+
+    cycle_run(ci, &app->cycle);
+    perf_compute(&app->cycle, ci, em->piston_count, &app->perf);
+    app->combustion_ready = true;
+}
+
+/* Where the flash should sit for a given piston: a little above the wrist
+ * pin origin, roughly at the crown -- close enough to the combustion
+ * chamber that the burst reads as coming from the right cylinder without
+ * needing to hunt down the actual chamber geometry. */
+static Vector3 flash_position_for_piston(const PartInstance *piston)
+{
+    BoundingBox bb = part_inst_bounds(piston);
+    return (Vector3){ (bb.min.x + bb.max.x) * 0.5f, bb.max.y, (bb.min.z + bb.max.z) * 0.5f };
+}
+
+void app_update_flashes(AppState *app)
+{
+    app->flash_count = 0;
+    if (!app->combustion_ready) return;
+
+    const EngineModel *em = &app->engine;
+    const CycleResult *cy = &app->cycle;
+
+    float heat = clampf(((float)cy->peak_p_kpa / 100.0f - 25.0f) / 70.0f, 0.0f, 1.0f);
+    Color flash_col = {
+        (unsigned char)lerpf(255.0f, 255.0f, heat),
+        (unsigned char)lerpf(130.0f, 250.0f, heat),
+        (unsigned char)lerpf( 40.0f, 225.0f, heat),
+        255
+    };
+
+    for (int c = 0; c < em->throw_count && app->flash_count < ENGINE_MAX_CYL; c++) {
+        int pi = em->cyl[c].piston_index;
+        if (pi < 0 || pi >= app->scene.count) continue;
+
+        double theta_c = app->crank_angle - em->cyl[c].firing_deg;
+        while (theta_c < 0.0)    theta_c += 720.0;
+        while (theta_c >= 720.0) theta_c -= 720.0;
+
+        int idx = (int)(theta_c + 0.5);
+        if (idx < 0) idx = 0; if (idx > 720) idx = 720;
+        double xb = cy->xb[idx];
+
+        float strength = (float)(4.0 * xb * (1.0 - xb));
+        if (strength < 0.02f) continue;
+
+        CombustionFlash *fl = &app->flashes[app->flash_count++];
+        fl->pos      = flash_position_for_piston(&app->scene.parts[pi]);
+        fl->strength = strength;
+        fl->color    = flash_col;
+    }
 }
 
 void app_status(AppState *app, const char *fmt, ...)
@@ -360,6 +464,8 @@ void app_frame(AppState *app)
     /* 3b. Work out what the user has built, then pose it. */
     engine_build(&app->scene, &app->engine);
     engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
+    app_update_combustion(app);
+    app_update_flashes(app);
 
     /* 4. Render the scene offscreen at real device resolution so it stays
      *    sharp on a HiDPI display. */
@@ -378,6 +484,8 @@ void app_frame(AppState *app)
     in.ghost      = app->ghost_active ? &app->ghost : NULL;
     in.snap       = app->snap;
     in.snap_valid = app->snap_valid;
+    in.flashes    = app->flashes;
+    in.flash_count= app->flash_count;
     renderer_draw(&app->renderer, &in);
 
     /* 5. Composite: scene underneath, ImGui on top. */

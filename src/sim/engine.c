@@ -90,9 +90,12 @@ void engine_build(const Scene *s, EngineModel *m)
 
     /* Bore comes from a piston if there is one, otherwise the block. */
     double bore = 0.0;
+    int first_piston = -1, first_rod = -1;
     for (int c = 0; c < throws; c++) {
         if (m->cyl[c].piston_index < 0) continue;
-        bore = part_inst_param_by_key(&s->parts[m->cyl[c].piston_index], "bore", 86.0f);
+        first_piston = m->cyl[c].piston_index;
+        first_rod = m->cyl[c].rod_index;
+        bore = part_inst_param_by_key(&s->parts[first_piston], "bore", 86.0f);
         break;
     }
     if (bore <= 0.0 && m->block_index >= 0)
@@ -112,9 +115,73 @@ void engine_build(const Scene *s, EngineModel *m)
 
     int with_piston = 0;
     for (int c = 0; c < throws; c++) if (m->cyl[c].piston_index >= 0) with_piston++;
+    m->piston_count = with_piston;
 
     m->displacement_cc = kin_swept_volume_cc(m->bore_mm, m->stroke_mm) * (double)(with_piston ? with_piston : complete);
     m->rod_ratio = kin_rod_ratio(m->rod_mm, m->stroke_mm);
+
+    /* Firing order: a four-stroke fires each cylinder once every two turns
+     * of the crank. Throws that share the same crank angle (a 360 degree
+     * twin, or cylinders paired across a V) take alternating revolutions so
+     * their power strokes do not try to land on top of each other. */
+    {
+        double seen[ENGINE_MAX_CYL]; int seen_n = 0;
+        for (int c = 0; c < throws; c++) {
+            if (m->cyl[c].rod_index < 0) { m->cyl[c].firing_deg = -1.0; continue; }
+            double base = fmod(m->cyl[c].kin.phase_deg, 360.0);
+            if (base < 0.0) base += 360.0;
+            int rev = 0;
+            for (int k = 0; k < seen_n; k++) {
+                if (fabs(seen[k] - base) < 0.01) rev = 1;
+            }
+            if (seen_n < ENGINE_MAX_CYL) seen[seen_n++] = base;
+            m->cyl[c].firing_deg = fmod(base + (rev ? 360.0 : 0.0), 720.0);
+        }
+    }
+
+    /* Compression ratio, from the parts actually bolted on -- not a number
+     * the user types in. Everything above the piston crown at top dead
+     * centre counts: the head's combustion chamber, the gasket's thickness,
+     * and whatever gap is left between the piston crown and the deck face,
+     * minus any dome the piston crown adds (or plus any dish it removes). */
+    m->has_head = (m->head_index >= 0);
+    double area_cm2 = ENGINR_PI * (bore * 0.05) * (bore * 0.05);
+
+    m->chamber_cc = (m->head_index >= 0)
+                  ? part_inst_param_by_key(&s->parts[m->head_index], "chamber", 42.0f)
+                  : 42.0;
+
+    m->gasket_cc = 0.0;
+    for (int i = 0; i < s->count; i++) {
+        if (s->parts[i].def == part_def_index("head_gasket")) {
+            double thick_mm = part_inst_param_by_key(&s->parts[i], "thick", 1.2f);
+            m->gasket_cc = area_cm2 * (thick_mm * 0.1);
+            break;
+        }
+    }
+
+    double deck_mm = (m->block_index >= 0)
+                    ? part_inst_param_by_key(&s->parts[m->block_index], "deck", 220.0f)
+                    : (m->stroke_mm * 0.5 + m->rod_mm + 32.0);
+    double comp_h_mm = (first_piston >= 0)
+                     ? part_inst_param_by_key(&s->parts[first_piston], "comp_h", 32.0f)
+                     : 32.0;
+    double rod_for_deck = (first_rod >= 0)
+                         ? part_inst_param_by_key(&s->parts[first_rod], "length", m->rod_mm)
+                         : m->rod_mm;
+
+    m->deck_clearance_mm = deck_mm - (m->stroke_mm * 0.5 + rod_for_deck + comp_h_mm);
+    m->deck_cc = area_cm2 * (m->deck_clearance_mm * 0.1);
+
+    m->crown_cc = (first_piston >= 0)
+                ? part_inst_param_by_key(&s->parts[first_piston], "crown_cc", 0.0f)
+                : 0.0;
+
+    m->clearance_cc = m->chamber_cc + m->gasket_cc + m->deck_cc - m->crown_cc;
+    if (m->clearance_cc < 0.3) m->clearance_cc = 0.3;   /* a real engine cannot seal a negative volume */
+
+    double swept_one_cc = kin_swept_volume_cc(m->bore_mm, m->stroke_mm);
+    m->compression_ratio = (swept_one_cc + m->clearance_cc) / m->clearance_cc;
 
     if (complete == 0) {
         snprintf(m->note, sizeof(m->note),
@@ -150,16 +217,29 @@ void engine_apply_pose(Scene *s, const EngineModel *m, double crank_deg)
     scene_resolve_links(s);
 }
 
-void engine_firing_angles(const EngineModel *m, double *out_deg, int *out_count)
+int engine_firing_order(const EngineModel *m, int *out_cyl, double *out_deg, int max)
 {
+    int idx[ENGINE_MAX_CYL];
     int n = 0;
     for (int c = 0; c < m->throw_count && n < ENGINE_MAX_CYL; c++) {
         if (m->cyl[c].rod_index < 0) continue;
-        /* A four-stroke fires each cylinder once every two revolutions.
-         * Alternate cylinders take the second revolution so the power
-         * strokes spread over the full 720 degrees. */
-        double a = m->cyl[c].kin.phase_deg + ((c % 2) ? 360.0 : 0.0);
-        out_deg[n++] = fmod(a, 720.0);
+        idx[n++] = c;
     }
-    *out_count = n;
+
+    /* Simple insertion sort by firing angle: n is at most a couple of
+     * dozen cylinders, so there is no reason to reach for qsort. */
+    for (int i = 1; i < n; i++) {
+        int key = idx[i];
+        double kd = m->cyl[key].firing_deg;
+        int j = i - 1;
+        while (j >= 0 && m->cyl[idx[j]].firing_deg > kd) { idx[j + 1] = idx[j]; j--; }
+        idx[j + 1] = key;
+    }
+
+    int written = (n < max) ? n : max;
+    for (int i = 0; i < written; i++) {
+        out_cyl[i] = idx[i];
+        out_deg[i] = m->cyl[idx[i]].firing_deg;
+    }
+    return written;
 }

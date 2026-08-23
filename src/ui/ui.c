@@ -602,6 +602,74 @@ static void panel_inspector(AppState *app)
     igEnd();
 }
 
+/* -------------------------------------------------------------- P-V plot */
+
+/* Linear-axis indicator diagram: the loop's shape is drawn once per frame
+ * from the cycle's own pressure/volume samples, with a marker riding round
+ * it at the current crank angle so the "as it runs" motion is visible even
+ * though the loop itself only changes when a parameter does. The enclosed
+ * area is the indicated work -- nothing about that is drawn specially, the
+ * shape alone is the whole story. */
+static void draw_pv_diagram(const CycleResult *cy, double crank_angle, float height)
+{
+    float avail_w = igGetContentRegionAvail().x;
+    float w = (avail_w > 160.0f) ? avail_w : 160.0f;
+
+    ImDrawList *dl = igGetWindowDrawList();
+    ImVec2 origin = igGetCursorScreenPos();
+    igInvisibleButton("##pv", iv2(w, height), 0);
+
+    ImVec2 pmin = origin, pmax = iv2(origin.x + w, origin.y + height);
+    ImDrawList_AddRectFilled(dl, pmin, pmax, igGetColorU32_Col(ImGuiCol_FrameBg, 1.0f), 2.0f, 0);
+    ImDrawList_AddRect(dl, pmin, pmax, igGetColorU32_Col(ImGuiCol_Border, 1.0f), 2.0f, 0, 1.0f);
+
+    double vmin = 1e30, vmax = -1e30, prmin = 1e30, prmax = -1e30;
+    for (int i = 0; i <= 720; i++) {
+        if (cy->v[i] < vmin) vmin = cy->v[i];
+        if (cy->v[i] > vmax) vmax = cy->v[i];
+        if (cy->p[i] < prmin) prmin = cy->p[i];
+        if (cy->p[i] > prmax) prmax = cy->p[i];
+    }
+    if (vmax - vmin < 1.0) vmax = vmin + 1.0;
+    if (prmax - prmin < 1.0) prmax = prmin + 1.0;
+    /* A little headroom so the loop never touches the frame. */
+    double vpad = (vmax - vmin) * 0.06, ppad = (prmax - prmin) * 0.08;
+    vmin -= vpad; vmax += vpad; prmin -= ppad; prmax += ppad;
+
+    const float pad = 6.0f;
+    #define PV_X(vv) (origin.x + pad + (float)(((vv) - vmin) / (vmax - vmin)) * (w - 2.0f * pad))
+    #define PV_Y(pp) (origin.y + height - pad - (float)(((pp) - prmin) / (prmax - prmin)) * (height - 2.0f * pad))
+
+    ImU32 loop_col = igGetColorU32_Col(ImGuiCol_PlotLines, 1.0f);
+    for (int i = 0; i < 720; i++) {
+        ImVec2 a = iv2(PV_X(cy->v[i]),     PV_Y(cy->p[i]));
+        ImVec2 b = iv2(PV_X(cy->v[i + 1]), PV_Y(cy->p[i + 1]));
+        ImDrawList_AddLine(dl, a, b, loop_col, 1.5f);
+    }
+
+    /* Current state point, interpolated between the two nearest samples. */
+    double ca = fmod(crank_angle, 720.0);
+    if (ca < 0.0) ca += 720.0;
+    int i0 = (int)ca; int i1 = (i0 + 1 > 720) ? 720 : i0 + 1;
+    double frac = ca - (double)i0;
+    double vnow = cy->v[i0] + (cy->v[i1] - cy->v[i0]) * frac;
+    double pnow = cy->p[i0] + (cy->p[i1] - cy->p[i0]) * frac;
+    ImDrawList_AddCircleFilled(dl, iv2(PV_X(vnow), PV_Y(pnow)), 4.0f,
+                              igGetColorU32_Col(ImGuiCol_HeaderActive, 1.0f) | 0xFF000000u, 12);
+    ImDrawList_AddCircleFilled(dl, iv2(PV_X(vnow), PV_Y(pnow)), 2.2f, 0xFFFFFFFFu, 12);
+
+    #undef PV_X
+    #undef PV_Y
+
+    char lbl[64];
+    snprintf(lbl, sizeof(lbl), "%.0f bar", prmax / 100.0);
+    ImDrawList_AddText_Vec2(dl, iv2(origin.x + 6.0f, origin.y + 4.0f),
+                            igGetColorU32_Col(ImGuiCol_TextDisabled, 1.0f), lbl, NULL);
+    snprintf(lbl, sizeof(lbl), "%.0f cc", vmax);
+    ImDrawList_AddText_Vec2(dl, iv2(origin.x + w - 60.0f, origin.y + height - 18.0f),
+                            igGetColorU32_Col(ImGuiCol_TextDisabled, 1.0f), lbl, NULL);
+}
+
 static void panel_sim_output(AppState *app)
 {
     if (!app->settings.panel_sim_output) return;
@@ -737,6 +805,133 @@ static void panel_sim_output(AppState *app)
                     }
                 }
                 igEndTabItem();
+            }
+            if (igBeginTabItem(ICON_FA_FIRE "  Combustion", NULL, 0)) {
+                const EngineModel *em = &app->engine;
+
+                if (em->piston_count == 0) {
+                    igTextDisabled0("Nothing to combust yet: attach a rod and piston to the crankshaft.");
+                    igEndTabItem();
+                } else {
+
+                igBeginGroup();
+                igSeparatorText("Setup");
+
+                igSetNextItemWidth(220.0f);
+                if (igBeginCombo("Fuel", fuel_at(app->fuel_index)->name, 0)) {
+                    for (int i = 0; i < fuel_count(); i++) {
+                        bool sel = (i == app->fuel_index);
+                        if (igSelectable_Bool(fuel_at(i)->name, sel, 0, IV2_ZERO)) app->fuel_index = i;
+                        if (sel) igSetItemDefaultFocus();
+                    }
+                    igEndCombo();
+                }
+                if (igIsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    igSetTooltip0(fuel_at(app->fuel_index)->note);
+
+                bool spark = (app->ignition_mode == IGN_SPARK);
+                if (igRadioButton_Bool("Spark ignition", spark)) app->ignition_mode = IGN_SPARK;
+                igSameLine(0.0f, 10.0f);
+                if (igRadioButton_Bool("Compression ignition", !spark)) app->ignition_mode = IGN_COMPRESSION;
+
+                igSetNextItemWidth(200.0f);
+                igSliderFloat("Lambda", &app->lambda, 0.6f, 1.6f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                if (igIsItemHovered(0)) igSetTooltip0("Mixture: 1.0 is chemically correct, above 1 is lean.");
+                igSetNextItemWidth(200.0f);
+                igSliderFloat("Volumetric eff.", &app->volumetric_efficiency, 0.3f, 1.2f, "%.2f",
+                              ImGuiSliderFlags_AlwaysClamp);
+                if (igIsItemHovered(0)) igSetTooltip0("How well the cylinder actually fills each intake stroke.");
+                igSetNextItemWidth(200.0f);
+                igSliderFloat(spark ? "Spark advance" : "Injection timing",
+                             &app->spark_advance_deg, 0.0f, 50.0f, "%.0f deg BTDC",
+                             ImGuiSliderFlags_AlwaysClamp);
+                igEndGroup();
+
+                igSameLine(0.0f, 30.0f);
+
+                igBeginGroup();
+                igSeparatorText("Ambient");
+                double temp_min = -20.0, temp_max = 50.0;
+                double sp_min = 85.0, sp_max = 108.0;
+                double hum_min = 0.0, hum_max = 100.0;
+                double alt_min = 0.0, alt_max = 5000.0;
+                igSetNextItemWidth(150.0f);
+                igSliderScalar("Temperature", ImGuiDataType_Double, &app->atmo.temperature_c,
+                               &temp_min, &temp_max, "%.0f C", 0);
+                igSetNextItemWidth(150.0f);
+                igSliderScalar("Sea level pressure", ImGuiDataType_Double, &app->atmo.sea_level_pressure_kpa,
+                               &sp_min, &sp_max, "%.1f kPa", 0);
+                igSetNextItemWidth(150.0f);
+                igSliderScalar("Humidity", ImGuiDataType_Double, &app->atmo.relative_humidity_pct,
+                               &hum_min, &hum_max, "%.0f %%", 0);
+                igSetNextItemWidth(150.0f);
+                igSliderScalar("Altitude", ImGuiDataType_Double, &app->atmo.altitude_m,
+                               &alt_min, &alt_max, "%.0f m", 0);
+                igText("Local: %.1f kPa, %.3f kg/m3, %.2f%% O2",
+                       app->atmo_now.pressure_kpa, app->atmo_now.density_kg_m3,
+                       app->atmo_now.oxygen_fraction * 100.0);
+                igEndGroup();
+
+                igSeparator();
+
+                if (!app->combustion_ready) {
+                    igTextDisabled0("Combustion not solved.");
+                } else {
+                    const CycleResult *cy = &app->cycle;
+                    const PerfResult  *pf = &app->perf;
+
+                    igBeginGroup();
+                    igSeparatorText("Cycle");
+                    igText("Compression      %.2f : 1", em->compression_ratio);
+                    igText("Ignited          %s", cy->ignited ? "yes" : "no");
+                    if (spark)
+                        igText("Ignitability     %.2f", cy->ignitability);
+                    else
+                        igText("Ignition delay   %.1f deg", cy->ignition_delay_deg);
+                    igText("Combustion eff.  %.0f %%", cy->comb_efficiency * 100.0);
+                    igText("Peak pressure    %.1f bar @ %.0f deg", cy->peak_p_kpa / 100.0, cy->peak_p_deg);
+                    igText("Peak temperature %.0f K", cy->peak_t_k);
+                    if (spark) {
+                        if (cy->knock_integral >= 1.0)
+                            igTextColored(ivrgb(THEME_RED), "Knock integral   %.2f  (KNOCKING)", cy->knock_integral);
+                        else
+                            igText("Knock integral   %.2f", cy->knock_integral);
+                        igText("Octane required  %.0f RON  (fuel is %.0f RON)",
+                               cy->octane_required, fuel_at(app->fuel_index)->octane_ron);
+                    }
+                    igEndGroup();
+
+                    igSameLine(0.0f, 30.0f);
+
+                    igBeginGroup();
+                    igSeparatorText("Performance");
+                    igText("IMEP net   %6.1f kPa", pf->imep_net_kpa);
+                    igText("FMEP       %6.1f kPa", pf->fmep_kpa);
+                    igText("BMEP       %6.1f kPa", pf->bmep_kpa);
+                    igText("Indicated  %6.1f Nm   %.2f kW", pf->indicated_torque_nm, pf->indicated_power_kw);
+                    igText("Brake      %6.1f Nm   %.2f kW  (%.1f hp)",
+                           pf->brake_torque_nm, pf->brake_power_kw, pf->brake_power_kw * 1.34102);
+                    if (pf->brake_power_kw > 0.05)
+                        igText("BSFC       %6.0f g/kWh   (%.1f%% thermal eff.)",
+                               pf->bsfc_g_kwh, pf->thermal_efficiency * 100.0);
+                    else
+                        igTextDisabled0("BSFC       n/a -- no net positive power");
+                    igEndGroup();
+
+                    igSpacing();
+                    ImVec4 note_col = !cy->ignited ? ivrgb(THEME_RED)
+                                    : (spark && cy->knock_integral >= 1.0) ? ivrgb(THEME_YELLOW)
+                                    : ivrgb(THEME_GREEN);
+                    igPushTextWrapPos(igGetContentRegionAvail().x + igGetCursorPosX());
+                    igTextColored(note_col, "%s", cy->note);
+                    igPopTextWrapPos();
+
+                    igSeparatorText("Pressure - Volume");
+                    draw_pv_diagram(cy, app->crank_angle, 220.0f);
+                    igTextDisabled0("the enclosed area is the indicated work done on the piston each cycle");
+                }
+                igEndTabItem();
+                }
             }
             if (igBeginTabItem(ICON_FA_TRIANGLE_EXCLAMATION "  Warnings", NULL, 0)) {
                 igTextColored(ivrgb(THEME_GREEN), "%s", "No warnings.");
