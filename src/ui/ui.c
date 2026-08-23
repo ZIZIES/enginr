@@ -621,7 +621,7 @@ static void draw_pv_diagram(const CycleResult *cy, double crank_angle, float hei
 
     ImVec2 pmin = origin, pmax = iv2(origin.x + w, origin.y + height);
     ImDrawList_AddRectFilled(dl, pmin, pmax, igGetColorU32_Col(ImGuiCol_FrameBg, 1.0f), 2.0f, 0);
-    ImDrawList_AddRect(dl, pmin, pmax, igGetColorU32_Col(ImGuiCol_Border, 1.0f), 2.0f, 0, 1.0f);
+    ImDrawList_AddRect(dl, pmin, pmax, igGetColorU32_Col(ImGuiCol_Border, 1.0f), 2.0f, 1.0f, 0);
 
     double vmin = 1e30, vmax = -1e30, prmin = 1e30, prmax = -1e30;
     for (int i = 0; i <= 720; i++) {
