@@ -13,6 +13,11 @@
 #include "sim/cycle.h"
 #include "sim/perf.h"
 #include "sim/fuel.h"
+#include "app/project.h"
+#include "export/case_gen.h"
+#include "export/scad_gen.h"
+#include "export/stl_export.h"
+#include "export/csv_export.h"
 
 #include "raylib.h"
 #include "raymath.h"
@@ -48,6 +53,15 @@ typedef struct CliOptions {
     float       sun;
     float       wind;
     float       run_seconds;   /* advance the thermal/water model this many seconds before reporting */
+
+    /* Projects and headless export -- see M7's "run a saved project from
+     * the command line, dump results to CSV, no window". */
+    const char *project;          /* load a saved .json project          */
+    const char *export_csv;       /* dump crank-angle data here, no window */
+    const char *export_stl;       /* render an STL via OpenSCAD, no window */
+    const char *export_scad;      /* just the .scad source, no window      */
+    bool        generate_case;    /* size an engine_case onto the scene first */
+    float       case_clearance_mm;
 } CliOptions;
 
 static void print_help(void)
@@ -80,6 +94,14 @@ static void print_help(void)
 "  enginr --wind <m/s>              wind speed over the engine bay\n"
 "  enginr --run-seconds <n>         (--report only) step the thermal model this\n"
 "                                   many seconds before printing, at --rpm if given\n"
+"  enginr --project <file.json>    open (or, combined with an export flag below,\n"
+"                                   headlessly load) a saved project\n"
+"  enginr --export-csv <file.csv>  headless: pressure/torque/acceleration vs crank\n"
+"                                   angle, no window\n"
+"  enginr --export-scad <file.scad> headless: just the OpenSCAD source, no window\n"
+"  enginr --export-stl <file.stl>  headless: render an STL via OpenSCAD, no window\n"
+"  enginr --generate-case          fit an engine_case onto the scene before exporting\n"
+"  enginr --case-clearance <mm>    clearance for --generate-case (default 15)\n"
 "\n"
 "fuels:\n");
     for (int i = 0; i < fuel_count(); i++)
@@ -110,6 +132,7 @@ static CliOptions parse_args(int argc, char **argv)
     o.sun  = -1.0f;
     o.wind = -1.0f;
     o.run_seconds = 0.0f;
+    o.case_clearance_mm = 15.0f;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -136,6 +159,12 @@ static CliOptions parse_args(int argc, char **argv)
         else if (strcmp(a, "--sun") == 0 && i + 1 < argc)         o.sun = (float)atof(argv[++i]);
         else if (strcmp(a, "--wind") == 0 && i + 1 < argc)        o.wind = (float)atof(argv[++i]);
         else if (strcmp(a, "--run-seconds") == 0 && i + 1 < argc) o.run_seconds = (float)atof(argv[++i]);
+        else if (strcmp(a, "--project") == 0 && i + 1 < argc)     o.project = argv[++i];
+        else if (strcmp(a, "--export-csv") == 0 && i + 1 < argc)  o.export_csv = argv[++i];
+        else if (strcmp(a, "--export-stl") == 0 && i + 1 < argc)  o.export_stl = argv[++i];
+        else if (strcmp(a, "--export-scad") == 0 && i + 1 < argc) o.export_scad = argv[++i];
+        else if (strcmp(a, "--generate-case") == 0)               o.generate_case = true;
+        else if (strcmp(a, "--case-clearance") == 0 && i + 1 < argc) o.case_clearance_mm = (float)atof(argv[++i]);
         else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) o.help = true;
         else TraceLog(LOG_WARNING, "unrecognised option: %s", a);
     }
@@ -373,28 +402,49 @@ int main(int argc, char **argv)
     if (opt.help)     { print_help(); return 0; }
     if (opt.selftest) return selftest_run();
 
-    if (opt.report) {
+    if (opt.report || opt.export_csv || opt.export_stl || opt.export_scad) {
         /* No window, no GL context: build just enough AppState to run the
          * model layer (scene, engine, combustion) headlessly. app_init()
          * is not called here because it also sets up rendering, which
-         * needs a live OpenGL context that --report deliberately avoids. */
+         * needs a live OpenGL context that this path deliberately avoids. */
         static AppState app;
         memset(&app, 0, sizeof(app));
         scene_init(&app.scene);
-        build_scene_from_cli(&app.scene, &opt);
 
-        app.fuel_index            = fuel_index("gasoline");
-        if (app.fuel_index < 0) app.fuel_index = 0;
-        app.ignition_mode          = IGN_SPARK;
-        app.lambda                 = 1.0f;
-        app.volumetric_efficiency  = 0.85f;
-        app.spark_advance_deg      = 16.0f;
-        app.rpm                    = (opt.rpm >= 0.0f) ? opt.rpm : 3000.0f;
-        atmosphere_defaults(&app.atmo);
+        if (opt.project) {
+            if (!project_load(&app, opt.project)) {
+                fprintf(stderr, "Could not open project: %s\n", opt.project);
+                return 1;
+            }
+        } else {
+            build_scene_from_cli(&app.scene, &opt);
+            app.fuel_index            = fuel_index("gasoline");
+            if (app.fuel_index < 0) app.fuel_index = 0;
+            app.ignition_mode          = IGN_SPARK;
+            app.lambda                 = 1.0f;
+            app.volumetric_efficiency  = 0.85f;
+            app.spark_advance_deg      = 16.0f;
+            app.rpm                    = 3000.0f;
+            atmosphere_defaults(&app.atmo);
+        }
+        if (opt.rpm >= 0.0f) app.rpm = opt.rpm;
         apply_combustion_options(&app, &opt);
         app.block_temp_c = app.atmo.temperature_c;
 
         engine_build(&app.scene, &app.engine);
+
+        if (opt.generate_case) {
+            CaseSpec spec;
+            if (case_gen_compute(&app.scene, &app.engine, opt.case_clearance_mm, &spec)) {
+                case_gen_apply(&app.scene, &spec);
+                engine_build(&app.scene, &app.engine);
+                TraceLog(LOG_INFO, "generated an engine case: %.0f x %.0f x %.0f mm",
+                        spec.length_mm, spec.width_mm, spec.height_mm);
+            } else {
+                TraceLog(LOG_WARNING, "could not generate a case -- no crank in the scene");
+            }
+        }
+
         app_update_combustion(&app);
 
         if (opt.run_seconds > 0.0f) {
@@ -412,7 +462,28 @@ int main(int argc, char **argv)
             app_update_combustion(&app);
         }
 
-        report(&app, &opt);
+        if (opt.export_scad) {
+            if (scad_generate(&app.scene, opt.export_scad)) printf("Wrote %s\n", opt.export_scad);
+            else fprintf(stderr, "Could not write %s\n", opt.export_scad);
+        }
+        if (opt.export_stl) {
+            char scad_tmp[1024];
+            snprintf(scad_tmp, sizeof(scad_tmp), "%s", opt.export_stl);
+            size_t sl = strlen(scad_tmp);
+            if (sl > 4 && strcmp(scad_tmp + sl - 4, ".stl") == 0) scad_tmp[sl - 4] = '\0';
+            strncat(scad_tmp, ".scad", sizeof(scad_tmp) - strlen(scad_tmp) - 1);
+
+            char err[512];
+            ExportResult er = stl_export(&app.scene, scad_tmp, opt.export_stl, err, sizeof(err));
+            if (er == EXPORT_OK) printf("Wrote %s\n", opt.export_stl);
+            else                 fprintf(stderr, "STL export failed: %s\n", err);
+        }
+        if (opt.export_csv) {
+            if (csv_export_cycle(&app, opt.export_csv)) printf("Wrote %s\n", opt.export_csv);
+            else fprintf(stderr, "Could not write %s (is there a complete cylinder to solve?)\n", opt.export_csv);
+        }
+
+        if (opt.report) report(&app, &opt);
         return 0;
     }
 
@@ -456,7 +527,15 @@ int main(int argc, char **argv)
     app_init(&app);
     ui_init(&app);
 
-    if (opt.preset || opt.place) {
+    if (opt.project) {
+        if (project_load(&app, opt.project)) {
+            undo_reset(&app.undo, &app.scene);
+            engine_build(&app.scene, &app.engine);
+            app_frame_selection(&app);
+        } else {
+            TraceLog(LOG_WARNING, "could not open project: %s", opt.project);
+        }
+    } else if (opt.preset || opt.place) {
         build_scene_from_cli(&app.scene, &opt);
         undo_reset(&app.undo, &app.scene);
         engine_build(&app.scene, &app.engine);

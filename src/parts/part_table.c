@@ -557,6 +557,52 @@ static PartDef PART_TABLE[] = {
     },
 },
 {
+    .id = "engine_case", .name = "Engine case", .category = CAT_BLOCK,
+    .desc = "The outer casting that encloses the rotating assembly. Its size is "
+            "not really a free choice -- File > Export > Generate Engine Case "
+            "measures how far the pistons and rods actually swing through a "
+            "full cycle and sizes this to fit around them with clearance to "
+            "spare, the same way you would size a real case around a built "
+            "short-block rather than the other way round. Dragging one in by "
+            "hand instead just gives a plain box shell at these defaults.",
+    .material = MAT_ALUMINIUM, .color = 0x8A9099,
+    .params = {
+        P_F("Length",       "length",        80, 1200, 320, "mm", "Along the crankshaft, clearance included."),
+        P_F("Width",        "width",         60,  600, 220, "mm", "Across the engine, clearance included."),
+        P_F("Height",       "height",       100,  900, 380, "mm", "Crank centreline span, clearance included."),
+        P_F("Wall",         "wall",           3,   25,   6, "mm", "Casting wall thickness."),
+        P_I("Feet",         "feet",           2,    8,   4,       "Mounting bosses along the bottom rail."),
+        P_F("Foot spacing", "foot_spacing",  20,  300,  80, "mm", "Centre to centre between adjacent feet."),
+        P_END
+    },
+    .mounts = {
+        M_END
+    },
+    .prims = {
+        /* Front and back walls (the "width" faces). */
+        { .kind = PRIM_BOX, .pos = { EC(0), EC(0), E2(0, 1, 0.5, 3, -0.5) },
+          .size = { EP(0, 1), EP(2, 1), EP(3, 1) }, .rot = { 0, 0, 0 }, .color = 0x8A9099, .repeat = R_ONCE },
+        { .kind = PRIM_BOX, .pos = { EC(0), EC(0), E2(0, 1, -0.5, 3, 0.5) },
+          .size = { EP(0, 1), EP(2, 1), EP(3, 1) }, .rot = { 0, 0, 0 }, .color = 0x8A9099, .repeat = R_ONCE },
+        /* Left and right walls (the "length" faces). */
+        { .kind = PRIM_BOX, .pos = { E2(0, 0, 0.5, 3, -0.5), EC(0), EC(0) },
+          .size = { EP(3, 1), EP(2, 1), EP(1, 1) }, .rot = { 0, 0, 0 }, .color = 0x848A93, .repeat = R_ONCE },
+        { .kind = PRIM_BOX, .pos = { E2(0, 0, -0.5, 3, 0.5), EC(0), EC(0) },
+          .size = { EP(3, 1), EP(2, 1), EP(1, 1) }, .rot = { 0, 0, 0 }, .color = 0x848A93, .repeat = R_ONCE },
+        /* Top and bottom, sealing the shell into a real enclosure. */
+        { .kind = PRIM_BOX, .pos = { EC(0), E2(0, 2, 0.5, 3, -0.5), EC(0) },
+          .size = { EP(0, 1), EP(3, 1), EP(1, 1) }, .rot = { 0, 0, 0 }, .color = 0x9096A0, .repeat = R_ONCE },
+        { .kind = PRIM_BOX, .pos = { EC(0), E2(0, 2, -0.5, 3, 0.5), EC(0) },
+          .size = { EP(0, 1), EP(3, 1), EP(1, 1) }, .rot = { 0, 0, 0 }, .color = 0x9096A0, .repeat = R_ONCE },
+        /* Mounting feet hanging below the bottom rail, spread along the
+         * crankshaft axis and centred the same way a bore array is. */
+        { .kind = PRIM_BOX, .pos = { EC(0), EKP(-7, 2, -0.5), EC(0) },
+          .size = { EC(26), EC(14), EC(26) }, .rot = { 0, 0, 0 }, .color = 0x6E747C,
+          .repeat = { 4, { EP(5, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
+        { .kind = PRIM_END }
+    },
+},
+{
     .id = "main_cap", .name = "Main cap", .category = CAT_BLOCK,
     .desc = "Clamps a crankshaft main journal into the block. The bolts through "
             "it carry every bit of combustion load that reaches the crank.",

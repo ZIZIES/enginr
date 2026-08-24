@@ -23,6 +23,7 @@
 #include "sim/dyno.h"
 #include "sim/loads.h"
 #include "audio/exhaust.h"
+#include "ui/file_dialog.h"
 
 /* How close two mount points have to be, in scene units, before they lock
  * together. Roughly 2.5 cm, which is a comfortable grab at working zoom. */
@@ -36,6 +37,18 @@ typedef enum SimState {
     SIM_RUNNING,
     SIM_PAUSED
 } SimState;
+
+/* What a confirmed FileDialogState result should actually do -- one dialog
+ * instance is reused for every Open/Save/Export flow rather than one per
+ * action, so this is how ui.c's confirm handler knows which. */
+typedef enum PendingFileAction {
+    FILE_ACTION_NONE = 0,
+    FILE_ACTION_OPEN_PROJECT,
+    FILE_ACTION_SAVE_PROJECT,
+    FILE_ACTION_EXPORT_SCAD,
+    FILE_ACTION_EXPORT_STL,
+    FILE_ACTION_EXPORT_CSV
+} PendingFileAction;
 
 typedef struct AppState {
     AppSettings settings;
@@ -174,6 +187,27 @@ typedef struct AppState {
     bool should_quit;
     char status_msg[256];
     double status_msg_time;
+
+    /* Save/Open/Export, all via the in-app file dialog (one shared
+     * instance -- see PendingFileAction) -- and the small "generate a
+     * case" modal, which just needs a clearance number before it can
+     * call case_gen_compute()/case_gen_apply(). */
+    FileDialogState   file_dialog;
+    PendingFileAction file_dialog_action;
+    bool              show_case_gen_modal;
+    float             case_gen_clearance_mm;
+
+    /* A status_msg is a five-second toast in the status bar -- fine for
+     * "Wrote foo.csv", useless for OpenSCAD's own (possibly multi-line)
+     * complaint about why it could not render an STL. That gets a modal
+     * that stays up until the user closes it. */
+    bool show_error_modal;
+    char error_title[64];
+    char error_message[1024];
+
+    /* Checked once at startup (it is a subprocess lookup -- not something
+     * to repeat every frame the File menu happens to be open). */
+    bool openscad_available;
 } AppState;
 
 void app_init(AppState *app);
@@ -246,7 +280,33 @@ void app_set_view_mode(AppState *app, ViewMode mode);
 void app_frame_selection(AppState *app);
 void app_status(AppState *app, const char *fmt, ...);
 
+/* A modal error dialog that stays up until the user closes it -- for a
+ * failure with real detail worth reading (OpenSCAD's own stderr output),
+ * as opposed to app_status()'s five-second status-bar toast. */
+void app_show_error(AppState *app, const char *title, const char *fmt, ...);
+
 /* Mouse ray through the viewport, in world space. */
 Ray  app_viewport_ray(const AppState *app, Vector2 mouse);
+
+/* ------------------------------------------- projects, export, case gen --
+ * The *_dialog functions just arm app->file_dialog (ui.c draws it and
+ * calls app_handle_file_dialog_result() once the user actually confirms a
+ * path) -- these are safe to call from a keyboard shortcut as well as a
+ * menu item, since they touch no ImGui state themselves. */
+void app_open_project_dialog(AppState *app);
+void app_save_project(AppState *app);            /* quick-save if a path is already known, else Save As */
+void app_save_project_as_dialog(AppState *app);
+void app_export_scad_dialog(AppState *app);
+void app_export_stl_dialog(AppState *app);
+void app_export_csv_dialog(AppState *app);
+
+/* Called once file_dialog_draw() reports the user actually confirmed a
+ * path, to perform whichever action was armed. */
+void app_handle_file_dialog_result(AppState *app, const char *path);
+
+/* Sizes and adds/refits an "engine_case" part from the current assembly's
+ * swept envelope (case_gen.h). A no-op with a status message when there is
+ * no crank to wrap. */
+void app_generate_case(AppState *app, float clearance_mm);
 
 #endif

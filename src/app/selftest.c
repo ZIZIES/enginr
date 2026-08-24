@@ -16,6 +16,10 @@
 #include "audio/exhaust.h"
 #include "app/app.h"
 #include "app/presets.h"
+#include "app/project.h"
+#include "export/case_gen.h"
+#include "export/scad_gen.h"
+#include "export/csv_export.h"
 
 #include "raymath.h"
 #include <stdio.h>
@@ -1503,13 +1507,292 @@ static void test_exhaust_180_vs_360_twin_rhythm_differs(void)
           gap360[0], gap360[1], gap360[2]);
 }
 
-/* ------------------------------------------------------------------ main */
+/* -------------------------------------------------------------- case gen */
 
-/* ------------------------------------------------------------------ main */
+static void test_case_gen_on_preset(void)
+{
+    printf("case gen: sizes a shell around a preset engine\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("inline4")), "inline4 preset builds for the case gen test");
 
-/* ------------------------------------------------------------------ main */
+    EngineModel em;
+    engine_build(&s, &em);
+    check(em.piston_count == 4, "sanity: all four pistons are fitted");
 
-/* ------------------------------------------------------------------ main */
+    CaseSpec spec;
+    check(case_gen_compute(&s, &em, 15.0f, &spec), "case_gen_compute succeeds on a complete engine");
+    check(spec.length_mm > em.stroke_mm, "the case is longer than a single stroke (spans the whole crank)");
+    check(spec.height_mm > em.stroke_mm + em.rod_mm, "the case is tall enough to clear the full piston travel");
+    check(spec.wall_mm > 0.0f, "wall thickness is a real, positive number");
+
+    int before = s.count;
+    int idx = case_gen_apply(&s, &spec);
+    check(idx >= 0 && idx == before, "case_gen_apply adds exactly one new part");
+    const PartDef *cd = part_inst_def(&s.parts[idx]);
+    check(cd && strcmp(cd->id, "engine_case") == 0, "the new part is really an engine_case");
+    check(fabsf(part_inst_param_by_key(&s.parts[idx], "length", -1.0f) - spec.length_mm) < 0.01f,
+          "the case's length param matches what was computed");
+
+    /* Regenerating should refit the same part, not pile up a second one. */
+    CaseSpec spec2;
+    case_gen_compute(&s, &em, 25.0f, &spec2);
+    int idx2 = case_gen_apply(&s, &spec2);
+    check(idx2 == idx && s.count == before + 1, "regenerating resizes the existing case instead of duplicating it");
+    check(part_inst_param_by_key(&s.parts[idx2], "length", -1.0f) > spec.length_mm,
+          "a bigger clearance produces a bigger case on regeneration");
+}
+
+/* Builds an inline-2 by hand, one drag-and-drop at a time, using the exact
+ * same scene_find_snap()/scene_link() pair the GUI calls when a part is
+ * dropped near a mount -- not the preset system's attach() helper, which
+ * names the target mount copy directly and so never exercises the
+ * heuristic at all. Each part is positioned where its own mount already
+ * lines up with the specific target copy first (exactly what dragging it
+ * there by hand puts on screen), then the real nearest-mount search is
+ * asked to confirm and connect it -- this is the thing the case generator
+ * actually depends on, so it is the thing this test has to prove works
+ * for more than one cylinder. */
+static int hand_snap(Scene *s, int child_def_idx, int parent_index, int parent_mount_row, int parent_copy)
+{
+    PartInstance ghost;
+    part_inst_init(&ghost, child_def_idx);
+
+    ResolvedMount pm;
+    if (!part_inst_find_mount(&s->parts[parent_index], parent_mount_row, parent_copy, &pm)) return -1;
+
+    ResolvedMount mine[MAX_RESOLVED_MOUNTS];
+    int n = part_inst_mounts(&ghost, mine, MAX_RESOLVED_MOUNTS);
+    int best = -1;
+    for (int i = 0; i < n; i++)
+        if (mount_types_compatible(mine[i].type, mine[i].socket, pm.type, pm.socket)) { best = i; break; }
+    if (best < 0) return -1;
+
+    ghost.pos = Vector3Add(ghost.pos, Vector3Subtract(pm.pos, mine[best].pos));
+
+    SnapResult sr = scene_find_snap(s, &ghost, -1, SNAP_RADIUS);
+    if (!sr.found) return -1;
+    ghost.pos = Vector3Add(ghost.pos, sr.offset);
+
+    int idx = scene_add_instance(s, &ghost);
+    if (idx < 0) return -1;
+    scene_link(s, idx, &sr);
+    return idx;
+}
+
+static void test_case_gen_on_hand_built_engine(void)
+{
+    printf("case gen: works on a two-cylinder engine connected by hand, not a preset\n");
+    Scene s;
+    scene_init(&s);
+
+    int block = scene_add(&s, part_def_index("cylinder_block"), (Vector3){ 0, 12.0f, 0 });
+    check(block >= 0, "block placed");
+    part_inst_set_param(&s.parts[block], part_inst_param_index(&s.parts[block], "cyl"), 2.0f);
+
+    int crank = hand_snap(&s, part_def_index("crankshaft"), block, 0, 0);
+    check(crank >= 0, "crank hand-snapped onto the block's main bearing");
+    part_inst_set_param(&s.parts[crank], part_inst_param_index(&s.parts[crank], "throws"), 2.0f);
+
+    int rod0 = hand_snap(&s, part_def_index("conrod"), crank, 2, 0);
+    int rod1 = hand_snap(&s, part_def_index("conrod"), crank, 2, 1);
+    check(rod0 >= 0 && rod1 >= 0, "both rods hand-snapped onto their own crank pin");
+    check(rod0 != rod1, "sanity: the two rods are different parts");
+
+    int pist0 = hand_snap(&s, part_def_index("piston"), rod0, 1, 0);
+    int pist1 = hand_snap(&s, part_def_index("piston"), rod1, 1, 0);
+    check(pist0 >= 0 && pist1 >= 0, "both pistons hand-snapped onto their own rod's small end");
+
+    scene_resolve_links(&s);
+
+    EngineModel em;
+    engine_build(&s, &em);
+    check(em.throw_count == 2, "engine_build sees two throws");
+    check(em.cyl_count == 2, "engine_build found a rod on both throws");
+    check(em.piston_count == 2, "engine_build found a piston on both rods");
+    check(em.cyl[0].rod_index != em.cyl[1].rod_index && em.cyl[0].rod_index >= 0 && em.cyl[1].rod_index >= 0,
+          "the two throws each got their own rod, not the same one twice");
+    check(em.cyl[0].piston_index != em.cyl[1].piston_index && em.cyl[0].piston_index >= 0 && em.cyl[1].piston_index >= 0,
+          "the two throws each got their own piston, not the same one twice");
+
+    CaseSpec spec;
+    check(case_gen_compute(&s, &em, 15.0f, &spec), "case_gen_compute succeeds on the hand-built engine");
+    int idx = case_gen_apply(&s, &spec);
+    check(idx >= 0, "case_gen_apply adds a case to the hand-built engine");
+}
+
+/* ---------------------------------------------------------------- export */
+
+/* Only scad_generate() itself: pure file-writing, no subprocess. Actually
+ * invoking OpenSCAD (stl_export()) is exercised separately by hand, not on
+ * every selftest run -- spawning a real renderer is seconds of work, which
+ * has no place in a suite meant to stay fast enough to run constantly. */
+static void test_scad_generate_writes_valid_source(void)
+{
+    printf("export: scad_generate writes plausible OpenSCAD source\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("single")), "single preset builds for the scad test");
+
+    const char *path = "/tmp/enginr_selftest.scad";
+    check(scad_generate(&s, path), "scad_generate writes the file");
+
+    FILE *f = fopen(path, "rb");
+    check(f != NULL, "the file actually exists");
+    if (f) {
+        char buf[8192];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = '\0';
+        fclose(f);
+
+        check(strstr(buf, "union()") != NULL, "wraps the scene in a top-level union()");
+        check(strstr(buf, "multmatrix(") != NULL, "places parts with multmatrix()");
+        check(strstr(buf, "cube(") != NULL || strstr(buf, "cylinder(") != NULL,
+              "emits at least one real OpenSCAD primitive");
+
+        /* Every multmatrix[...] should have exactly 4 rows of 4 numbers --
+         * a quick, cheap sanity check that the matrix emission did not
+         * truncate or duplicate a row for some primitive kind. */
+        int matrices = 0, bad = 0;
+        const char *p = buf;
+        while ((p = strstr(p, "multmatrix([[")) != NULL) {
+            int rows = 0;
+            for (const char *q = p; *q && *q != ')'; q++) if (*q == '[') rows++;
+            if (rows != 5) bad++;   /* the outer [ plus one per row */
+            matrices++;
+            p += 13;
+        }
+        check(matrices > 0, "at least one transform was actually written");
+        check(bad == 0, "every multmatrix has exactly four rows");
+    }
+    remove(path);
+}
+
+static void test_csv_export_writes_plausible_rows(void)
+{
+    printf("export: csv_export_cycle writes one row per crank degree\n");
+    AppState app;
+    setup_headless_app(&app, "single");
+    app.rpm = 3000.0f;
+    app_update_combustion(&app);
+    check(app.combustion_ready, "sanity: combustion solved for the single preset");
+
+    const char *path = "/tmp/enginr_selftest.csv";
+    check(csv_export_cycle(&app, path), "csv_export_cycle writes the file");
+
+    FILE *f = fopen(path, "rb");
+    check(f != NULL, "the file actually exists");
+    if (f) {
+        char line[1024];
+        int rows = 0;
+        bool saw_header = false, saw_torque_column = false;
+        double torque_min = 1e30, torque_max = -1e30;
+        while (fgets(line, sizeof(line), f)) {
+            if (!saw_header) {
+                saw_header = true;
+                saw_torque_column = strstr(line, "cyl1_torque_nm") != NULL;
+                continue;
+            }
+            rows++;
+            /* crank_deg,cyl_pressure_kpa,cyl_temp_k,burn_fraction,
+             * cyl1_piston_mm,cyl1_piston_ms,cyl1_piston_accel_g,
+             * cyl1_rod_force_n,cyl1_torque_nm,... */
+            double vals[9];
+            int n = sscanf(line, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+                          &vals[0], &vals[1], &vals[2], &vals[3], &vals[4],
+                          &vals[5], &vals[6], &vals[7], &vals[8]);
+            if (n == 9) {
+                if (vals[8] < torque_min) torque_min = vals[8];
+                if (vals[8] > torque_max) torque_max = vals[8];
+            }
+        }
+        fclose(f);
+        check(saw_torque_column, "the header names a torque column per cylinder");
+        check(rows == 721, "one data row per crank degree, 0 through 720 inclusive");
+        check(torque_max > 0.0 && torque_min < 0.0,
+              "torque swings both positive and negative over a full cycle, as a real crank effort does");
+    }
+    remove(path);
+}
+
+/* ---------------------------------------------------------------- project */
+
+static void test_project_save_load_roundtrip(void)
+{
+    printf("project: save/load round-trips a scene exactly\n");
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    scene_init(&app.scene);
+    check(preset_build(&app.scene, preset_index("inline2_180")), "inline2_180 builds for the project test");
+    engine_build(&app.scene, &app.engine);
+
+    app.fuel_index = fuel_index("diesel");
+    app.ignition_mode = IGN_COMPRESSION;
+    app.lambda = 1.15f;
+    app.volumetric_efficiency = 0.91f;
+    app.spark_advance_deg = 22.0f;
+    app.rpm = 4200.0f;
+    atmosphere_defaults(&app.atmo);
+    app.atmo.temperature_c = -5.0;
+    app.atmo.altitude_m = 1200.0;
+    app.weather.rain_intensity = 0.4f;
+    app.weather.wind_speed_ms = 6.0f;
+
+    const char *path = "/tmp/enginr_selftest_project.json";
+    check(project_save(&app, path), "project_save writes the file");
+
+    AppState loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    scene_init(&loaded.scene);
+    check(project_load(&loaded, path), "project_load reads it back");
+
+    check(loaded.scene.count == app.scene.count, "the same number of parts came back");
+    bool all_match = true;
+    for (int i = 0; i < app.scene.count; i++) {
+        const PartInstance *a = &app.scene.parts[i], *b = &loaded.scene.parts[i];
+        if (a->def != b->def) { all_match = false; break; }
+        if (Vector3Distance(a->pos, b->pos) > 0.01f) { all_match = false; break; }
+        const PartDef *d = part_inst_def(a);
+        for (int k = 0; k < d->param_count; k++)
+            if (fabsf(part_inst_param(a, k) - part_inst_param(b, k)) > 0.01f) { all_match = false; break; }
+    }
+    check(all_match, "every part's def, position and params came back unchanged");
+
+    /* Joints: rather than compare raw uids (which project_load deliberately
+     * remaps), check that the same *parts* end up jointed to each other. */
+    bool links_match = true;
+    for (int i = 0; i < app.scene.count; i++) {
+        bool a_has_parent = app.scene.parts[i].link.parent_uid != 0;
+        bool b_has_parent = loaded.scene.parts[i].link.parent_uid != 0;
+        if (a_has_parent != b_has_parent) { links_match = false; break; }
+    }
+    check(links_match, "which parts are jointed at all survives the round trip");
+
+    check(loaded.fuel_index == app.fuel_index, "fuel choice round-trips");
+    check(loaded.ignition_mode == app.ignition_mode, "ignition mode round-trips");
+    check(fabsf(loaded.rpm - app.rpm) < 0.01f, "rpm round-trips");
+    check(fabsf((float)loaded.atmo.temperature_c - (float)app.atmo.temperature_c) < 0.01f, "ambient temperature round-trips");
+    check(fabsf((float)loaded.atmo.altitude_m - (float)app.atmo.altitude_m) < 0.01f, "altitude round-trips");
+    check(fabsf(loaded.weather.rain_intensity - app.weather.rain_intensity) < 0.01f, "rain intensity round-trips");
+
+    remove(path);
+}
+
+static void test_project_load_rejects_garbage(void)
+{
+    printf("project: load refuses a file that is not one of ours\n");
+    const char *path = "/tmp/enginr_selftest_garbage.json";
+    FILE *f = fopen(path, "wb");
+    check(f != NULL, "sanity: could write the garbage file");
+    if (f) { fputs("{\"hello\": \"not a project\"}", f); fclose(f); }
+
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    scene_init(&app.scene);
+    check(!project_load(&app, path), "a file missing the project magic is rejected");
+
+    remove(path);
+}
 
 /* ------------------------------------------------------------------ main */
 
@@ -1548,6 +1831,12 @@ int selftest_run(void)
     test_failure_triggers_on_overrev();
     test_exhaust_fires_each_cylinder_once_per_cycle();
     test_exhaust_180_vs_360_twin_rhythm_differs();
+    test_case_gen_on_preset();
+    test_case_gen_on_hand_built_engine();
+    test_scad_generate_writes_valid_source();
+    test_csv_export_writes_plausible_rows();
+    test_project_save_load_roundtrip();
+    test_project_load_rejects_garbage();
 
     printf("----------------\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail;

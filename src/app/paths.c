@@ -59,6 +59,36 @@ const char *paths_config_dir(void)
     return g_dir;
 }
 
+const char *paths_projects_dir(void)
+{
+    static char dir[1024];
+    static int  ready = 0;
+    if (ready) return dir;
+
+#if defined(_WIN32)
+    const char *home = getenv("USERPROFILE");
+    if (home && *home) snprintf(dir, sizeof(dir), "%s\\Documents\\Enginr", home);
+    else               snprintf(dir, sizeof(dir), "Enginr");
+#else
+    const char *home = getenv("HOME");
+    char docs[1024];
+    if (home && *home) {
+        snprintf(docs, sizeof(docs), "%s/Documents", home);
+        struct stat st;
+        if (stat(docs, &st) == 0 && (st.st_mode & S_IFDIR))
+            snprintf(dir, sizeof(dir), "%s/Enginr", docs);
+        else
+            snprintf(dir, sizeof(dir), "%s/Enginr", home);
+    } else {
+        snprintf(dir, sizeof(dir), "Enginr");
+    }
+#endif
+
+    make_dirs(dir);
+    ready = 1;
+    return dir;
+}
+
 const char *paths_config_file(const char *filename)
 {
     static char bufs[4][1200];

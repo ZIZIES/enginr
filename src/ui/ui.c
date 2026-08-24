@@ -1,6 +1,7 @@
 #include "ui/ui.h"
 #include "ui/imgui_c.h"
 #include "ui/theme.h"
+#include "ui/file_dialog.h"
 #include "app/app.h"
 #include "app/paths.h"
 #include "parts/part_inst.h"
@@ -132,13 +133,30 @@ static void draw_menu_bar(AppState *app)
             }
             igEndMenu();
         }
-        igMenuItem_Bool("Open Project...", MOD "+O", false, false);
+        if (igMenuItem_Bool("Open Project...", MOD "+O", false, true)) app_open_project_dialog(app);
         igSeparator();
-        igMenuItem_Bool("Save", MOD "+S", false, false);
-        igMenuItem_Bool("Save As...", MOD "+Shift+S", false, false);
+        if (igMenuItem_Bool("Save", MOD "+S", false, true)) app_save_project(app);
+        if (igMenuItem_Bool("Save As...", MOD "+Shift+S", false, true)) app_save_project_as_dialog(app);
         igSeparator();
-        igMenuItem_Bool("Export STL...", NULL, false, false);
-        igMenuItem_Bool("Export CSV...", NULL, false, false);
+        if (igMenuItem_Bool("Generate Engine Case...", NULL, false, app->engine.has_crank))
+            app->show_case_gen_modal = true;
+        if (igIsItemHovered(0))
+            igSetTooltip0("Sweeps the piston and rod motion through a full cycle and sizes a "
+                         "case to enclose it, with clearance and mounting feet.");
+        if (igMenuItem_Bool("Export OpenSCAD (.scad)...", NULL, false, app->scene.count > 0))
+            app_export_scad_dialog(app);
+        if (igMenuItem_Bool("Export STL...", NULL, false, app->scene.count > 0 && app->openscad_available))
+            app_export_stl_dialog(app);
+        if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            igSetTooltip0(app->openscad_available
+                ? "Renders through OpenSCAD."
+                : "OpenSCAD was not found on this machine. Install it (\"brew install "
+                  "--cask openscad\" on macOS) to render STLs, or use Export OpenSCAD "
+                  "(.scad) and render it yourself.");
+        }
+        if (igMenuItem_Bool("Export CSV...", NULL, false, app->combustion_ready))
+            app_export_csv_dialog(app);
+        if (igIsItemHovered(0)) igSetTooltip0("Pressure, torque and piston motion vs crank angle, one row per degree.");
         igSeparator();
         if (igMenuItem_Bool("Exit", MOD "+Q", false, true)) app->should_quit = true;
         igEndMenu();
@@ -1256,10 +1274,34 @@ static void panel_help(AppState *app)
         igBulletText("%s", "F: frame everything   Home: reset the camera");
         igBulletText("%s", "Tab: switch between the 3D and 2D views");
 
+        igSeparatorText("Building");
+        igBulletText("%s", "Drag a part from the Part Library onto the viewport to place it");
+        igBulletText("%s", "Drag it near a compatible mount point and it snaps into place");
+        igBulletText("%s", "Click to select; the Inspector's sliders edit the selected part live");
+        igBulletText("%s", "W: move tool   E: rotate tool");
+        igBulletText("%s", MOD "+D: duplicate   Del: delete   " MOD "+A: select all");
+        igBulletText("%s", MOD "+Z / " MOD "+Shift+Z: undo / redo");
+
         igSeparatorText("Simulation");
         igBulletText("%s", "Space: run / pause");
         igBulletText("%s", ".: advance a single step");
         igBulletText("%s", MOD "+R: reset back to the start of the cycle");
+        igBulletText("%s", "The Environment panel's weather sliders feed real physics: power, block "
+                           "temperature, friction and hard-start behaviour all respond to them");
+
+        igSeparatorText("Overlays and analysis");
+        igBulletText("%s", "Inspector > Viewport: heat map / stress overlay, cutaway, exploded view");
+        igBulletText("%s", "Simulation Output > Readout: vibration (balance) and validity (green/yellow/red)");
+        igBulletText("%s", "Over-revving or over-pressuring an engine lets a rod go -- Reset repairs it");
+        igBulletText("%s", "Simulate > Dyno Sweep plots torque and power across an rpm range");
+        igBulletText("%s", "The speaker icon next to the rpm slider mutes the exhaust note");
+
+        igSeparatorText("Projects and export");
+        igBulletText("%s", MOD "+N / " MOD "+O: new / open project");
+        igBulletText("%s", MOD "+S / " MOD "+Shift+S: save / save as");
+        igBulletText("%s", "File > Generate Engine Case sizes a case around the built assembly");
+        igBulletText("%s", "File > Export renders an OpenSCAD (.scad) file and, via a real OpenSCAD "
+                           "install, an STL -- or dumps crank-angle data to CSV");
 
         igSeparatorText("Panels");
         igTextWrapped0("Drag a panel by its tab to re-dock it anywhere, including on top of "
@@ -1286,6 +1328,64 @@ static void draw_about(AppState *app)
         igText("Dear ImGui %s", igGetVersion());
         igSeparator();
         if (igButton("Close", iv2(120.0f, 0.0f))) igCloseCurrentPopup();
+        igEndPopup();
+    }
+}
+
+/* ------------------------------------------------- file dialog / case gen */
+
+static void draw_error_modal(AppState *app)
+{
+    if (app->show_error_modal) {
+        igOpenPopup_Str(app->error_title, 0);
+        app->show_error_modal = false;
+    }
+    ImGuiViewport *vp = igGetMainViewport();
+    igSetNextWindowPos(iv2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f),
+                       ImGuiCond_Appearing, iv2(0.5f, 0.5f));
+    igSetNextWindowSizeConstraints(iv2(280.0f, 0.0f), iv2(640.0f, 480.0f), NULL, NULL);
+    if (igBeginPopupModal(app->error_title, NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+        igPushTextWrapPos(560.0f);
+        igTextWrapped0(app->error_message);
+        igPopTextWrapPos();
+        igSpacing();
+        if (igButton("Close", iv2(120.0f, 0.0f))) igCloseCurrentPopup();
+        igEndPopup();
+    }
+}
+
+static void draw_file_dialog(AppState *app)
+{
+    if (!app->file_dialog.open) return;
+    char path[1024];
+    if (file_dialog_draw(&app->file_dialog, path, sizeof(path)))
+        app_handle_file_dialog_result(app, path);
+}
+
+static void draw_case_gen_modal(AppState *app)
+{
+    if (app->show_case_gen_modal) {
+        igOpenPopup_Str("Generate Engine Case", 0);
+        app->show_case_gen_modal = false;
+    }
+    ImGuiViewport *vp = igGetMainViewport();
+    igSetNextWindowPos(iv2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f),
+                       ImGuiCond_Appearing, iv2(0.5f, 0.5f));
+    if (igBeginPopupModal("Generate Engine Case", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+        igTextWrapped0("Sweeps the piston and rod motion through a full 720 degree cycle, unions it "
+                       "with the block and head, and wraps a shelled case around the result with "
+                       "this much clearance to spare on every side.");
+        igSpacing();
+        float lo = 2.0f, hi = 60.0f;
+        igSetNextItemWidth(220.0f);
+        igSliderScalar("Clearance (mm)", ImGuiDataType_Float, &app->case_gen_clearance_mm, &lo, &hi, "%.0f", 0);
+        igSpacing();
+        if (igButton("Generate", iv2(120.0f, 0.0f))) {
+            app_generate_case(app, app->case_gen_clearance_mm);
+            igCloseCurrentPopup();
+        }
+        igSameLine(0.0f, 8.0f);
+        if (igButton("Cancel", iv2(120.0f, 0.0f))) igCloseCurrentPopup();
         igEndPopup();
     }
 }
@@ -1351,6 +1451,9 @@ void ui_draw(AppState *app)
     panel_sim_output(app);
     panel_help(app);
     draw_about(app);
+    draw_error_modal(app);
+    draw_file_dialog(app);
+    draw_case_gen_modal(app);
 
     /* The central node is the 3D viewport: it hosts no ImGui window, the
      * scene is blitted underneath it. */

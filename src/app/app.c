@@ -1,6 +1,12 @@
 #include "app/app.h"
 #include "ui/ui.h"
 #include "app/presets.h"
+#include "app/project.h"
+#include "app/paths.h"
+#include "export/case_gen.h"
+#include "export/scad_gen.h"
+#include "export/stl_export.h"
+#include "export/csv_export.h"
 #include "rlImGui.h"
 #include "raymath.h"
 #include "sim/fuel.h"
@@ -80,6 +86,15 @@ void app_init(AppState *app)
     app->status_msg[0]    = '\0';
     app->status_msg_time  = 0.0;
 
+    memset(&app->file_dialog, 0, sizeof(app->file_dialog));
+    app->file_dialog_action  = FILE_ACTION_NONE;
+    app->show_case_gen_modal = false;
+    app->case_gen_clearance_mm = 15.0f;
+    app->show_error_modal    = false;
+    app->error_title[0]      = '\0';
+    app->error_message[0]    = '\0';
+    app->openscad_available  = stl_export_available();
+
     viewcam_frame(&app->cam, scene_bounds(&app->scene));
 }
 
@@ -151,6 +166,146 @@ void app_load_preset(AppState *app, int index)
     engine_build(&app->scene, &app->engine);
     app_frame_selection(app);
     app_status(app, "Loaded %s", p->name);
+}
+
+/* ------------------------------------------------ projects and export ---
+ * app.h's doc comment on these covers the split: opening the dialog is
+ * cheap enough to call from anywhere (a menu item, a keyboard shortcut),
+ * while actually reading or writing a file only happens once the user has
+ * confirmed a real path, in app_handle_file_dialog_result() below. */
+
+void app_open_project_dialog(AppState *app)
+{
+    file_dialog_open(&app->file_dialog, FILE_DIALOG_OPEN, "Open Project",
+                     paths_projects_dir(), NULL, ".json");
+    app->file_dialog_action = FILE_ACTION_OPEN_PROJECT;
+}
+
+/* Directory part of a saved path, for reopening the Save dialog where the
+ * project already lives rather than always back at the default folder. */
+static void dir_of(const char *path, char *out, size_t out_size)
+{
+    snprintf(out, out_size, "%s", path);
+    char *slash = strrchr(out, '/');
+#if defined(_WIN32)
+    char *bslash = strrchr(out, '\\');
+    if (bslash > slash) slash = bslash;
+#endif
+    if (slash) *slash = '\0';
+    else       snprintf(out, out_size, "%s", paths_projects_dir());
+}
+
+void app_save_project_as_dialog(AppState *app)
+{
+    char dir[1024];
+    if (app->scene.path[0]) dir_of(app->scene.path, dir, sizeof(dir));
+    else                    snprintf(dir, sizeof(dir), "%s", paths_projects_dir());
+
+    file_dialog_open(&app->file_dialog, FILE_DIALOG_SAVE, "Save Project As",
+                     dir, app->scene.name, ".json");
+    app->file_dialog_action = FILE_ACTION_SAVE_PROJECT;
+}
+
+void app_save_project(AppState *app)
+{
+    if (!app->scene.path[0]) { app_save_project_as_dialog(app); return; }
+    if (project_save(app, app->scene.path)) {
+        app->scene.dirty = false;
+        app_status(app, "Saved %s", app->scene.path);
+    } else {
+        app_status(app, "Could not save %s", app->scene.path);
+    }
+}
+
+void app_export_scad_dialog(AppState *app)
+{
+    file_dialog_open(&app->file_dialog, FILE_DIALOG_SAVE, "Export OpenSCAD",
+                     paths_projects_dir(), app->scene.name, ".scad");
+    app->file_dialog_action = FILE_ACTION_EXPORT_SCAD;
+}
+
+void app_export_stl_dialog(AppState *app)
+{
+    file_dialog_open(&app->file_dialog, FILE_DIALOG_SAVE, "Export STL",
+                     paths_projects_dir(), app->scene.name, ".stl");
+    app->file_dialog_action = FILE_ACTION_EXPORT_STL;
+}
+
+void app_export_csv_dialog(AppState *app)
+{
+    file_dialog_open(&app->file_dialog, FILE_DIALOG_SAVE, "Export CSV",
+                     paths_projects_dir(), app->scene.name, ".csv");
+    app->file_dialog_action = FILE_ACTION_EXPORT_CSV;
+}
+
+void app_handle_file_dialog_result(AppState *app, const char *path)
+{
+    PendingFileAction action = app->file_dialog_action;
+    app->file_dialog_action = FILE_ACTION_NONE;
+
+    switch (action) {
+    case FILE_ACTION_OPEN_PROJECT:
+        if (project_load(app, path)) {
+            undo_reset(&app->undo, &app->scene);
+            app_sim_reset(app);
+            engine_build(&app->scene, &app->engine);
+            app_frame_selection(app);
+            app_status(app, "Opened %s", app->scene.name);
+        } else {
+            app_status(app, "Could not open %s", path);
+        }
+        break;
+
+    case FILE_ACTION_SAVE_PROJECT:
+        if (project_save(app, path)) {
+            snprintf(app->scene.path, sizeof(app->scene.path), "%s", path);
+            app->scene.dirty = false;
+            app_status(app, "Saved %s", path);
+        } else {
+            app_status(app, "Could not save %s", path);
+        }
+        break;
+
+    case FILE_ACTION_EXPORT_SCAD:
+        if (scad_generate(&app->scene, path)) app_status(app, "Wrote %s", path);
+        else                                  app_status(app, "Could not write %s", path);
+        break;
+
+    case FILE_ACTION_EXPORT_STL: {
+        char scad_path[1024];
+        snprintf(scad_path, sizeof(scad_path), "%s", path);
+        size_t l = strlen(scad_path);
+        if (l > 4 && strcmp(scad_path + l - 4, ".stl") == 0) scad_path[l - 4] = '\0';
+        strncat(scad_path, ".scad", sizeof(scad_path) - strlen(scad_path) - 1);
+
+        char err[512];
+        ExportResult er = stl_export(&app->scene, scad_path, path, err, sizeof(err));
+        if (er == EXPORT_OK) app_status(app, "Wrote %s", path);
+        else                 app_show_error(app, "STL Export Failed", "%s", err);
+        break;
+    }
+
+    case FILE_ACTION_EXPORT_CSV:
+        if (csv_export_cycle(app, path)) app_status(app, "Wrote %s", path);
+        else app_status(app, "Could not export CSV -- is there a complete cylinder to solve?");
+        break;
+
+    case FILE_ACTION_NONE:
+    default:
+        break;
+    }
+}
+
+void app_generate_case(AppState *app, float clearance_mm)
+{
+    CaseSpec spec;
+    if (!case_gen_compute(&app->scene, &app->engine, clearance_mm, &spec)) {
+        app_status(app, "Nothing to wrap a case around -- build a crank and at least one cylinder first");
+        return;
+    }
+    case_gen_apply(&app->scene, &spec);
+    app_commit(app, "Generate engine case");
+    app_status(app, "Generated a %.0f x %.0f x %.0f mm case", spec.length_mm, spec.width_mm, spec.height_mm);
 }
 
 void app_place_part(AppState *app, int def_index, Vector3 pos)
@@ -604,6 +759,16 @@ void app_status(AppState *app, const char *fmt, ...)
     app->status_msg_time = GetTime();
 }
 
+void app_show_error(AppState *app, const char *title, const char *fmt, ...)
+{
+    snprintf(app->error_title, sizeof(app->error_title), "%s", title);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(app->error_message, sizeof(app->error_message), fmt, ap);
+    va_end(ap);
+    app->show_error_modal = true;
+}
+
 Ray app_viewport_ray(const AppState *app, Vector2 mouse)
 {
     Camera3D cam = viewcam_camera(&app->cam, app->view_mode);
@@ -643,6 +808,8 @@ static void handle_shortcuts(AppState *app)
     if (mod && IsKeyPressed(KEY_R)) app_sim_reset(app);
     if (mod && IsKeyPressed(KEY_Q)) app->should_quit = true;
     if (mod && IsKeyPressed(KEY_N)) app_new_project(app);
+    if (mod && IsKeyPressed(KEY_O)) app_open_project_dialog(app);
+    if (mod && IsKeyPressed(KEY_S)) { if (shift) app_save_project_as_dialog(app); else app_save_project(app); }
 
     if (mod && IsKeyPressed(KEY_Z)) { if (shift) app_redo(app); else app_undo(app); }
     if (mod && IsKeyPressed(KEY_D)) app_duplicate_selection(app);

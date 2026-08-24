@@ -14,4 +14,12 @@ const char *paths_config_dir(void);
  * need to keep it. */
 const char *paths_config_file(const char *filename);
 
+/* Where the Save/Open dialogs start by default, created if needed:
+ * macOS:  ~/Documents/Enginr
+ * Linux:  ~/Documents/Enginr (or ~/Enginr if there is no Documents)
+ * Win:    %USERPROFILE%\Documents\Enginr
+ * A real, findable folder rather than the hidden config directory above,
+ * since project files are something a user actually wants to see again. */
+const char *paths_projects_dir(void);
+
 #endif
