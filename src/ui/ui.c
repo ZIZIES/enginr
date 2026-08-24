@@ -194,7 +194,11 @@ static void draw_menu_bar(AppState *app)
         if (igMenuItem_Bool(ICON_FA_ARROW_ROTATE_LEFT "  Reset", MOD "+R", false, true))
             app_sim_reset(app);
         igSeparator();
-        igMenuItem_Bool("Dyno Sweep...", NULL, false, false);
+        if (igMenuItem_Bool(ICON_FA_GAUGE_HIGH "  Dyno Sweep", NULL, false, app->engine.piston_count > 0)) {
+            app_run_dyno_sweep(app, app->dyno_rpm_min, app->dyno_rpm_max);
+            app->dyno_focus_once = true;
+            app->settings.panel_sim_output = true;
+        }
         igEndMenu();
     }
 
@@ -289,11 +293,24 @@ static void draw_toolbar(AppState *app)
         igTextDisabled0("RPM");
         igSameLine(0.0f, 6.0f);
         igSetNextItemWidth(190.0f);
-        igSliderFloat("##rpm", &app->rpm, 0.0f, 12000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+        igSliderFloat("##rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
         if (igIsItemHovered(0)) igSetTooltip0("Crankshaft speed the animation and the readout use.");
 
         igSameLine(0.0f, 12.0f);
         igTextDisabled("%.0f deg", app->crank_angle);
+
+        igSameLine(0.0f, 12.0f);
+        igTextDisabled0("|");
+        igSameLine(0.0f, 12.0f);
+
+        const char *vol_icon = app->exhaust.muted ? ICON_FA_VOLUME_XMARK
+                              : (app->exhaust.master_volume < 0.4f ? ICON_FA_VOLUME_LOW : ICON_FA_VOLUME_HIGH);
+        if (tool_button(vol_icon, "Mute exhaust note", true, app->exhaust.muted))
+            app->exhaust.muted = !app->exhaust.muted;
+        igSameLine(0.0f, 6.0f);
+        igSetNextItemWidth(80.0f);
+        igSliderFloat("##exhaust_vol", &app->exhaust.master_volume, 0.0f, 1.0f, "", 0);
+        if (igIsItemHovered(0)) igSetTooltip0("Exhaust note volume.");
 
         igSameLine(0.0f, 12.0f);
         igTextDisabled0("|");
@@ -601,6 +618,33 @@ static void panel_inspector(AppState *app)
         igCheckbox("Axes", &app->renderer.show_axes);
         igSameLine(0.0f, 10.0f);
         igCheckbox("Mounts", &app->renderer.show_mounts);
+
+        igSeparatorText("Overlay");
+        if (igRadioButton_Bool("None", app->overlay_mode == OVERLAY_NONE)) app->overlay_mode = OVERLAY_NONE;
+        igSameLine(0.0f, 10.0f);
+        if (igRadioButton_Bool("Heat", app->overlay_mode == OVERLAY_HEAT)) app->overlay_mode = OVERLAY_HEAT;
+        igSameLine(0.0f, 10.0f);
+        if (igRadioButton_Bool("Stress", app->overlay_mode == OVERLAY_STRESS)) app->overlay_mode = OVERLAY_STRESS;
+        if (app->overlay_mode == OVERLAY_HEAT)
+            igTextDisabled0("Blue = cool, red = hot -- every part's own estimated temperature.");
+        else if (app->overlay_mode == OVERLAY_STRESS)
+            igTextDisabled0("Green to red as a rod's load approaches its material yield. Grey = not modelled.");
+
+        igSeparatorText("Cutaway / Explode");
+        igCheckbox("Cutaway", &app->cutaway_enabled);
+        igSameLine(0.0f, 10.0f);
+        igBeginDisabled(!app->cutaway_enabled);
+        {
+            float zero = 0.0f, one = 1.0f;
+            igSetNextItemWidth(-1.0f);
+            igSliderScalar("##cutaway_pos", ImGuiDataType_Float, &app->cutaway_position, &zero, &one, "%.2f", 0);
+        }
+        igEndDisabled();
+
+        float zero = 0.0f, one = 1.0f;
+        igSetNextItemWidth(-1.0f);
+        igSliderScalar("##explode", ImGuiDataType_Float, &app->explode_factor, &zero, &one, "%.2f", 0);
+        igTextDisabled0("Explode -- pulls every part outward from the assembly's centre.");
     }
     igEnd();
 }
@@ -822,7 +866,7 @@ static void panel_sim_output(AppState *app)
                 igText("Crank angle  %.1f deg", app->crank_angle);
                 igText("Sim time     %.3f s", app->sim_time);
                 igSetNextItemWidth(150.0f);
-                igSliderFloat("rpm", &app->rpm, 0.0f, 12000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                igSliderFloat("rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
                 igSameLine(0.0f, 10.0f);
                 igSetNextItemWidth(120.0f);
                 igSliderFloat("step", &app->step_degrees, 0.5f, 90.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
@@ -830,6 +874,36 @@ static void panel_sim_output(AppState *app)
                 for (int i = 0; i < app->scene.count; i++) mass += part_inst_mass(&app->scene.parts[i]);
                 igText("Parts        %d   (%.1f kg)", scene_part_count(&app->scene), mass);
                 igEndGroup();
+
+                igSameLine(0.0f, 26.0f);
+
+                igBeginGroup();
+                igSeparatorText("Vibration");
+                const BalanceResult *bal = &app->balance;
+                igText("Primary force    %6.0f N", bal->primary_force_n);
+                igText("Secondary force  %6.0f N", bal->secondary_force_n);
+                igText("Primary couple   %6.0f Nm", bal->primary_couple_nm);
+                igText("Secondary couple %6.0f Nm", bal->secondary_couple_nm);
+                ImVec4 rc = bal->roughness_index < 60.0  ? ivrgb(THEME_GREEN)
+                          : bal->roughness_index < 160.0 ? ivrgb(THEME_YELLOW)
+                                                          : ivrgb(THEME_RED);
+                igTextColored(rc, "Roughness index  %6.0f", bal->roughness_index);
+                if (igIsItemHovered(0))
+                    igSetTooltip0("A rough ranking, not a physical unit: how hard the reciprocating "
+                                 "assembly shakes at this rpm and crank phasing.");
+                igEndGroup();
+
+                igSeparatorText("Validity");
+                {
+                    ImVec4 vc = app->validity.worst == VALID_OK ? ivrgb(THEME_GREEN)
+                              : app->validity.worst == VALID_WARN ? ivrgb(THEME_YELLOW)
+                                                                  : ivrgb(THEME_RED);
+                    const char *label = app->validity.worst == VALID_OK ? "OK"
+                                      : app->validity.worst == VALID_WARN ? "Caution" : "Problem";
+                    igTextColored(vc, "%s  %s", ICON_FA_CIRCLE, label);
+                    igSameLine(0.0f, 10.0f);
+                    igTextDisabled0("full checklist is on the Warnings tab");
+                }
 
                 if (em->cyl_count > 0) {
                     igSeparatorText("Cylinders");
@@ -1038,8 +1112,92 @@ static void panel_sim_output(AppState *app)
                 igEndTabItem();
                 }
             }
+            {
+                ImGuiTabItemFlags dyno_flags = app->dyno_focus_once ? ImGuiTabItemFlags_SetSelected : 0;
+                if (igBeginTabItem(ICON_FA_GAUGE_HIGH "  Dyno", NULL, dyno_flags)) {
+                    app->dyno_focus_once = false;
+
+                    igSetNextItemWidth(140.0f);
+                    igSliderFloat("min rpm", &app->dyno_rpm_min, 200.0f, 15000.0f, "%.0f",
+                                  ImGuiSliderFlags_AlwaysClamp);
+                    igSameLine(0.0f, 10.0f);
+                    igSetNextItemWidth(140.0f);
+                    igSliderFloat("max rpm", &app->dyno_rpm_max, 1000.0f, 30000.0f, "%.0f",
+                                  ImGuiSliderFlags_AlwaysClamp);
+                    if (app->dyno_rpm_max < app->dyno_rpm_min + 500.0f)
+                        app->dyno_rpm_max = app->dyno_rpm_min + 500.0f;
+
+                    igSameLine(0.0f, 16.0f);
+                    igBeginDisabled(app->engine.piston_count == 0);
+                    if (igButton(ICON_FA_PLAY "  Run Sweep", iv2(140.0f, 0.0f)))
+                        app_run_dyno_sweep(app, app->dyno_rpm_min, app->dyno_rpm_max);
+                    igEndDisabled();
+                    if (app->engine.piston_count == 0)
+                        igTextDisabled0("Attach a rod and piston to the crankshaft before sweeping.");
+
+                    if (!app->dyno_ready) {
+                        igTextDisabled0("No sweep yet -- press Run Sweep.");
+                    } else {
+                        const DynoResult *d = &app->dyno;
+                        igSeparatorText("Curves");
+
+                        static float torque_buf[DYNO_MAX_POINTS], power_buf[DYNO_MAX_POINTS];
+                        float tmin = 1e30f, tmax = -1e30f, pmin = 1e30f, pmax = -1e30f;
+                        for (int i = 0; i < d->count; i++) {
+                            torque_buf[i] = (float)d->points[i].torque_nm;
+                            power_buf[i]  = (float)d->points[i].power_kw;
+                            if (torque_buf[i] < tmin) tmin = torque_buf[i];
+                            if (torque_buf[i] > tmax) tmax = torque_buf[i];
+                            if (power_buf[i] < pmin) pmin = power_buf[i];
+                            if (power_buf[i] > pmax) pmax = power_buf[i];
+                        }
+                        if (tmax - tmin < 1.0f) tmax = tmin + 1.0f;
+                        if (pmax - pmin < 1.0f) pmax = pmin + 1.0f;
+                        float pad_t = (tmax - tmin) * 0.1f, pad_p = (pmax - pmin) * 0.1f;
+
+                        float w = igGetContentRegionAvail().x * 0.5f - 6.0f;
+                        if (w < 160.0f) w = 160.0f;
+
+                        char torque_overlay[64], power_overlay[64];
+                        snprintf(torque_overlay, sizeof(torque_overlay), "torque (Nm), peak %.0f @ %.0f rpm",
+                                d->points[d->peak_torque_idx].torque_nm, d->points[d->peak_torque_idx].rpm);
+                        snprintf(power_overlay, sizeof(power_overlay), "power (kW), peak %.1f @ %.0f rpm",
+                                d->points[d->peak_power_idx].power_kw, d->points[d->peak_power_idx].rpm);
+
+                        igPlotLines_FloatPtr("##dyno_torque", torque_buf, d->count, 0, torque_overlay,
+                                             tmin - pad_t, tmax + pad_t, iv2(w, 160.0f), sizeof(float));
+                        igSameLine(0.0f, 12.0f);
+                        igPlotLines_FloatPtr("##dyno_power", power_buf, d->count, 0, power_overlay,
+                                             pmin - pad_p, pmax + pad_p, iv2(w, 160.0f), sizeof(float));
+                        igTextDisabled("horizontal axis: %.0f to %.0f rpm", d->points[0].rpm, d->points[d->count - 1].rpm);
+
+                        int knocking = 0;
+                        for (int i = 0; i < d->count; i++) if (d->points[i].knocking) knocking++;
+                        if (knocking > 0)
+                            igTextColored(ivrgb(THEME_YELLOW), "%d of %d points across the sweep are knocking.",
+                                         knocking, d->count);
+
+                        igSeparatorText("At the sweep's peaks");
+                        igText("Peak torque   %.1f Nm at %.0f rpm  (%.0f g/kWh BSFC)",
+                               d->points[d->peak_torque_idx].torque_nm, d->points[d->peak_torque_idx].rpm,
+                               d->points[d->peak_torque_idx].bsfc_g_kwh);
+                        igText("Peak power    %.2f kW  /  %.1f hp  at %.0f rpm",
+                               d->points[d->peak_power_idx].power_kw,
+                               d->points[d->peak_power_idx].power_kw * 1.34102,
+                               d->points[d->peak_power_idx].rpm);
+                    }
+                    igEndTabItem();
+                }
+            }
             if (igBeginTabItem(ICON_FA_TRIANGLE_EXCLAMATION "  Warnings", NULL, 0)) {
                 int count = 0;
+
+                if (app->failed) {
+                    igTextColored(ivrgb(THEME_RED), "Cylinder %d let go: the rod's stress exceeded its "
+                                  "material's yield. Reset the simulation to repair it.",
+                                  app->fail_cylinder + 1);
+                    count++;
+                }
 
                 if (app->hydrolocked) {
                     igTextColored(ivrgb(THEME_RED), "%s",
@@ -1054,11 +1212,6 @@ static void panel_sim_output(AppState *app)
                     count++;
                 }
 
-                if (app->combustion_ready && app->ignition_mode == IGN_SPARK && app->cycle.knock_integral >= 1.0) {
-                    igTextColored(ivrgb(THEME_RED), "Knocking: %s", app->cycle.note);
-                    count++;
-                }
-
                 if (thermal_hard_start(app->block_temp_c)) {
                     igTextColored(ivrgb(THEME_YELLOW), "%s",
                                   "Block is cold enough that the oil is thick: expect a slow, hard start.");
@@ -1070,8 +1223,15 @@ static void panel_sim_output(AppState *app)
                     count++;
                 }
 
-                if (app->combustion_ready && !app->cycle.ignited) {
-                    igTextColored(ivrgb(THEME_YELLOW), "Not igniting: %s", app->cycle.note);
+                /* Everything else -- rod/stroke ratio, piston-to-head
+                 * clearance, fuel and ignition presence, peak piston
+                 * acceleration -- comes from the same validity checklist a
+                 * builder would actually run, recomputed every frame. */
+                for (int i = 0; i < app->validity.count; i++) {
+                    const ValidityIssue *is = &app->validity.issues[i];
+                    if (is->severity == VALID_OK) continue;
+                    igTextColored(is->severity == VALID_ERROR ? ivrgb(THEME_RED) : ivrgb(THEME_YELLOW),
+                                  "%s", is->message);
                     count++;
                 }
 

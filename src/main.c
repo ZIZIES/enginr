@@ -6,6 +6,10 @@
 #include "ui/ui.h"
 #include "ui/imgui_c.h"
 #include "sim/engine.h"
+#include "sim/loads.h"
+#include "sim/balance.h"
+#include "sim/validity.h"
+#include "sim/dyno.h"
 #include "sim/cycle.h"
 #include "sim/perf.h"
 #include "sim/fuel.h"
@@ -312,6 +316,51 @@ static void report(AppState *app, const CliOptions *o)
            pf->brake_torque_nm, pf->brake_power_kw, pf->brake_power_kw * 1.34102);
     printf("  BSFC            %.0f g/kWh\n", pf->bsfc_g_kwh);
     printf("  thermal eff.    %.1f%%\n", pf->thermal_efficiency * 100.0);
+
+    printf("\nRod load (cylinder 1, at top dead centre just after firing)\n");
+    if (em.cyl[0].rod_index >= 0 && em.cyl[0].piston_index >= 0) {
+        const PartInstance *rod  = &app->scene.parts[em.cyl[0].rod_index];
+        const PartInstance *pist = &app->scene.parts[em.cyl[0].piston_index];
+        const PartDef *rod_def = part_inst_def(rod);
+        double beam_w = part_inst_param_by_key(rod, "beam_w", 22.0f);
+        double beam_t = part_inst_param_by_key(rod, "beam_t", 13.0f);
+        double cross  = loads_rod_cross_section_mm2(beam_w, beam_t);
+        double yield_mpa = material_info(rod_def->material)->yield_mpa;
+        double piston_mass = part_inst_mass(pist);
+
+        RodLoadResult rl, worst;
+        memset(&worst, 0, sizeof(worst));
+        for (int deg = 0; deg < 720; deg += 2) {
+            SliderState st;
+            kin_solve(&em.cyl[0].kin, (double)(deg % 360), app->cycle_in.rpm, &st);
+            loads_rod_instant(cy->p[deg], app->atmo_now.pressure_kpa, em.bore_mm,
+                              piston_mass, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
+            if (rl.stress_fraction > worst.stress_fraction) worst = rl;
+        }
+        printf("  rod material    %s (yield %.0f MPa)\n", material_info(rod_def->material)->name, yield_mpa);
+        printf("  rod cross-sect  %.0f mm2\n", cross);
+        printf("  peak stress     %.0f MPa  (%.0f%% of yield)%s\n",
+               worst.stress_mpa, worst.stress_fraction * 100.0,
+               worst.stress_fraction > 1.0 ? "  -- WOULD FAIL" : "");
+    } else {
+        printf("  (no complete rod/piston on cylinder 1)\n");
+    }
+
+    BalanceResult bal;
+    balance_compute(&em, app->cycle_in.rpm, &bal);
+    printf("\nBalance at %.0f rpm\n", app->cycle_in.rpm);
+    printf("  primary force    %.0f N\n", bal.primary_force_n);
+    printf("  secondary force  %.0f N\n", bal.secondary_force_n);
+    printf("  primary couple   %.0f Nm\n", bal.primary_couple_nm);
+    printf("  secondary couple %.0f Nm\n", bal.secondary_couple_nm);
+    printf("  roughness index  %.0f\n", bal.roughness_index);
+
+    ValidityReport vr;
+    validity_check(&app->scene, &em, app->cycle_in.rpm, app->ignition_mode, &vr);
+    printf("\nValidity: %s\n", vr.worst == VALID_OK ? "green" : vr.worst == VALID_WARN ? "yellow" : "red");
+    for (int i = 0; i < vr.count; i++)
+        printf("  [%s] %s\n", vr.issues[i].severity == VALID_ERROR ? "red" :
+               vr.issues[i].severity == VALID_WARN ? "yellow" : "green", vr.issues[i].message);
 }
 
 /* ------------------------------------------------------------------ main */

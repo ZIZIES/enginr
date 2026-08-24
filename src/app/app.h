@@ -18,6 +18,11 @@
 #include "sim/perf.h"
 #include "sim/atmosphere.h"
 #include "sim/thermal.h"
+#include "sim/balance.h"
+#include "sim/validity.h"
+#include "sim/dyno.h"
+#include "sim/loads.h"
+#include "audio/exhaust.h"
 
 /* How close two mount points have to be, in scene units, before they lock
  * together. Roughly 2.5 cm, which is a comfortable grab at working zoom. */
@@ -98,6 +103,53 @@ typedef struct AppState {
     double water_ingested;           /* 0 (dry) .. 1 (hydrolocked)          */
     bool   hydrolocked;
 
+    /* Analysis, recomputed alongside combustion every frame. */
+    BalanceResult   balance;
+    ValidityReport  validity;
+
+    /* Per-cylinder instantaneous rod stress fraction (0 = unloaded, 1.0 =
+     * right at the material's yield), evaluated at the crank angle each
+     * cylinder is actually at right now -- what the stress overlay colours
+     * parts by, and what the failure check watches. */
+    double rod_stress_fraction[ENGINE_MAX_CYL];
+
+    /* Per scene-part-index overlay values, recomputed every frame: a
+     * temperature estimate for every part (the heat map) and a stress
+     * fraction for whichever parts are a rod, piston or crankshaft right
+     * now (the stress overlay). Indexed the same as Scene.parts[]. */
+    float part_temp_c[SCENE_MAX_PARTS];
+    float part_stress[SCENE_MAX_PARTS];
+
+    /* Dyno: a sweep is a deliberate user action (Simulate > Dyno Sweep),
+     * not something recomputed every frame, since it takes noticeably
+     * longer than one frame's budget and represents a specific rpm range
+     * the user chose, not "whatever rpm the crank is at right now". */
+    DynoResult dyno;
+    bool       dyno_ready;
+    bool       dyno_focus_once;   /* jump the Simulation Output panel to the Dyno tab once */
+    float      dyno_rpm_min, dyno_rpm_max;
+
+    /* Overlays and viewport presentation ---------------------------------- */
+    OverlayMode overlay_mode;
+    bool   cutaway_enabled;
+    float  cutaway_position;     /* 0..1 along the crank axis                */
+    float  explode_factor;       /* 0 = assembled, 1 = fully blown apart     */
+
+    /* Failure simulation: once a rod's stress fraction crosses 1.0, that
+     * rod and its piston are unlinked from the crank and given a simple
+     * ballistic flight (initial velocity from the crank's own motion at
+     * the instant of failure, then gravity) rather than continuing to
+     * follow the joint that no longer physically exists. */
+    bool     failed;
+    int      fail_cylinder;
+    int      fail_rod_index, fail_piston_index;
+    double   fail_sim_time;
+    Vector3  fail_rod_vel, fail_piston_vel;
+    Vector3  fail_rod_angvel, fail_piston_angvel;
+    PartLink fail_saved_link;   /* the rod's joint, snapshotted so a reset can restore it exactly */
+
+    ExhaustSynth exhaust;
+
     /* So the Environment panel can show the curve actually bending when the
      * weather changes rather than just a single instantaneous number. */
     float  thermal_history[THERMAL_HISTORY_LEN];
@@ -159,6 +211,36 @@ void app_update_flashes(AppState *app);
  * so this frame's heat input is available, and before the next frame reuses
  * block_temp_c as the cycle's wall temperature. */
 void app_update_thermal(AppState *app, float dt_s);
+
+/* Balance analysis and the validity checklist, both cheap to recompute
+ * every frame -- pure lookups and small sums over the already-built
+ * EngineModel. */
+void app_update_analysis(AppState *app);
+
+/* Per-cylinder instantaneous rod stress at the crank angle each cylinder is
+ * actually at right now, and the failure check that watches it. Call after
+ * engine_apply_pose() and app_update_combustion() so this frame's pressure
+ * trace and poses are current. */
+void app_update_loads(AppState *app);
+
+/* Per-part temperature estimate for the heat map overlay, over every part
+ * currently in the scene. Cheap: category and id lookups over numbers
+ * already computed elsewhere. */
+void app_update_overlay_colors(AppState *app);
+
+/* Runs a dyno sweep at the current fuel/ignition/lambda/VE/atmosphere
+ * settings across [rpm_min, rpm_max] and stores it in app->dyno. A
+ * deliberate action (menu item / button), not part of the per-frame loop. */
+void app_run_dyno_sweep(AppState *app, float rpm_min, float rpm_max);
+
+/* Advances a failed rod's free-flight one step (velocity, then gravity,
+ * then a fixed tumble) and pulls its still-linked piston along with it.
+ * A no-op when nothing has failed. */
+void app_advance_failure(AppState *app, float dt_s);
+
+/* Clears a triggered failure and puts the flown-off rod and piston back on
+ * their joints -- part of a full simulation reset. */
+void app_clear_failure(AppState *app);
 
 void app_set_view_mode(AppState *app, ViewMode mode);
 void app_frame_selection(AppState *app);

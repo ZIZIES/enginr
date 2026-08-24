@@ -20,6 +20,17 @@ typedef struct CylinderModel {
     int    piston_index;
     double firing_deg;        /* crank angle of its power stroke, 0 .. 720 */
     SliderCrank kin;
+
+    /* Where this cylinder actually sits along the crank, world units (cm)
+     * -- read straight off the piston (or rod) once joints are resolved,
+     * not re-derived from the crank's own spacing parameter, so it is
+     * exactly where the parts really are. Used for the balance couple. */
+    double axial_pos_cm;
+
+    /* Piston mass plus the (conventional) third of the rod that moves with
+     * it rather than spinning with the crank pin -- what the balance
+     * analysis calls the reciprocating mass. */
+    double recip_mass_kg;
 } CylinderModel;
 
 typedef struct EngineModel {

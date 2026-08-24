@@ -88,6 +88,19 @@ void engine_build(const Scene *s, EngineModel *m)
         }
     }
 
+    /* Axial position and reciprocating mass, for the balance analysis --
+     * read from whichever of piston/rod actually exists, so a cylinder
+     * missing its piston still contributes a (smaller, rod-only) figure
+     * rather than dropping out of the sum entirely. */
+    for (int c = 0; c < throws; c++) {
+        int ri = m->cyl[c].rod_index, pi = m->cyl[c].piston_index;
+        double mass = 0.0;
+        if (pi >= 0) { m->cyl[c].axial_pos_cm = s->parts[pi].pos.x; mass += part_inst_mass(&s->parts[pi]); }
+        else if (ri >= 0) m->cyl[c].axial_pos_cm = s->parts[ri].pos.x;
+        if (ri >= 0) mass += part_inst_mass(&s->parts[ri]) / 3.0;
+        m->cyl[c].recip_mass_kg = mass;
+    }
+
     /* Bore comes from a piston if there is one, otherwise the block. */
     double bore = 0.0;
     int first_piston = -1, first_rod = -1;

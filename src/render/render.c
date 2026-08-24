@@ -52,8 +52,11 @@ static const char *LIT_FS =
 "in vec4 fragColor;\n"
 "uniform vec4 colDiffuse;\n"
 "uniform vec3 viewPos;\n"
+"uniform float cutawayOn;\n"
+"uniform float cutawayZ;\n"
 "out vec4 finalColor;\n"
 "void main() {\n"
+"    if (cutawayOn > 0.5 && fragPos.z > cutawayZ) discard;\n"
 "    vec3 n = normalize(fragNormal);\n"
 "    vec3 v = normalize(viewPos - fragPos);\n"
 "    if (dot(n, v) < 0.0) n = -n;\n"
@@ -378,7 +381,9 @@ void renderer_init(Renderer *r)
     r->grid_ready = true;
 
     r->lit = LoadShaderFromMemory(LIT_VS, LIT_FS);
-    r->loc_view_pos = GetShaderLocation(r->lit, "viewPos");
+    r->loc_view_pos   = GetShaderLocation(r->lit, "viewPos");
+    r->loc_cutaway_on = GetShaderLocation(r->lit, "cutawayOn");
+    r->loc_cutaway_z  = GetShaderLocation(r->lit, "cutawayZ");
 
     r->mat = LoadMaterialDefault();
     r->mat.shader = r->lit;
@@ -529,6 +534,58 @@ static void draw_part(Renderer *r, const PartInstance *p, unsigned char alpha, b
     }
 }
 
+/* Same as draw_part, but offset in world space first -- the only thing the
+ * exploded view needs, since every part already carries its own absolute
+ * position rather than a parent-relative one. */
+static void draw_part_offset(Renderer *r, const PartInstance *p, unsigned char alpha,
+                             bool tint_override, Color override_col, Vector3 offset)
+{
+    if (offset.x == 0.0f && offset.y == 0.0f && offset.z == 0.0f) {
+        draw_part(r, p, alpha, tint_override, override_col);
+        return;
+    }
+    PartInstance tmp = *p;
+    tmp.pos = Vector3Add(tmp.pos, offset);
+    draw_part(r, &tmp, alpha, tint_override, override_col);
+}
+
+/* A thermal-camera-style ramp: cool blue through green and yellow to a hot
+ * red, the palette anyone glancing at a heat map already reads correctly. */
+static Color heat_ramp_color(float temp_c)
+{
+    static const Color stops[5] = {
+        {  40,  60, 190, 255 },
+        {  40, 180, 220, 255 },
+        {  70, 210,  90, 255 },
+        { 250, 210,  40, 255 },
+        { 235,  40,  30, 255 },
+    };
+    float t = clampf((temp_c - 20.0f) / 480.0f, 0.0f, 1.0f) * 4.0f;
+    int i = (int)t; if (i > 3) i = 3;
+    float f = t - (float)i;
+    Color a = stops[i], b = stops[i + 1];
+    return (Color){ (unsigned char)(a.r + (b.r - a.r) * f),
+                    (unsigned char)(a.g + (b.g - a.g) * f),
+                    (unsigned char)(a.b + (b.b - a.b) * f), 255 };
+}
+
+/* Green well under yield, through yellow, to red at or past it. */
+static Color stress_ramp_color(float fraction)
+{
+    static const Color stops[3] = {
+        {  70, 200,  90, 255 },
+        { 250, 210,  40, 255 },
+        { 235,  40,  30, 255 },
+    };
+    float t = clampf(fraction, 0.0f, 1.0f) * 2.0f;
+    int i = (int)t; if (i > 1) i = 1;
+    float f = t - (float)i;
+    Color a = stops[i], b = stops[i + 1];
+    return (Color){ (unsigned char)(a.r + (b.r - a.r) * f),
+                    (unsigned char)(a.g + (b.g - a.g) * f),
+                    (unsigned char)(a.b + (b.b - a.b) * f), 255 };
+}
+
 /* A handful of fixed directions, reused for every flash so the burst reads
  * as a consistent starburst rather than a random sparkle each frame. */
 static const Vector3 FLASH_SPARK_DIRS[8] = {
@@ -632,8 +689,43 @@ void renderer_draw(Renderer *r, const RenderInput *in)
             SetShaderValue(r->lit, r->loc_view_pos, vp, SHADER_UNIFORM_VEC3);
 
             const Scene *sc = in->scene;
-            for (int i = 0; i < sc->count; i++)
-                draw_part(r, &sc->parts[i], 255, false, WHITE);
+            BoundingBox scene_bb = scene_bounds(sc);
+
+            {
+                float on = in->cutaway_enabled ? 1.0f : 0.0f;
+                float z  = Lerp(scene_bb.max.z, 0.0f, clampf(in->cutaway_position, 0.0f, 1.0f));
+                SetShaderValue(r->lit, r->loc_cutaway_on, &on, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(r->lit, r->loc_cutaway_z, &z, SHADER_UNIFORM_FLOAT);
+            }
+
+            Vector3 explode_center = {
+                (scene_bb.min.x + scene_bb.max.x) * 0.5f,
+                (scene_bb.min.y + scene_bb.max.y) * 0.5f,
+                (scene_bb.min.z + scene_bb.max.z) * 0.5f
+            };
+
+            for (int i = 0; i < sc->count; i++) {
+                Vector3 offset = { 0, 0, 0 };
+                if (in->explode_factor > 0.001f) {
+                    BoundingBox pb = part_inst_bounds(&sc->parts[i]);
+                    Vector3 pc = { (pb.min.x + pb.max.x) * 0.5f,
+                                   (pb.min.y + pb.max.y) * 0.5f,
+                                   (pb.min.z + pb.max.z) * 0.5f };
+                    offset = Vector3Scale(Vector3Subtract(pc, explode_center), in->explode_factor * 1.4f);
+                }
+
+                bool tint = false;
+                Color col = WHITE;
+                if (in->overlay_mode == OVERLAY_HEAT && in->part_temp_c) {
+                    tint = true;
+                    col = heat_ramp_color(in->part_temp_c[i]);
+                } else if (in->overlay_mode == OVERLAY_STRESS && in->part_stress) {
+                    tint = true;
+                    col = (in->part_stress[i] > 0.001f) ? stress_ramp_color(in->part_stress[i])
+                                                         : (Color){ 95, 95, 100, 255 };
+                }
+                draw_part_offset(r, &sc->parts[i], 255, tint, col, offset);
+            }
 
             /* Selection: box plus the mount points you can snap to. */
             for (int i = 0; i < sc->count; i++) {
@@ -658,7 +750,7 @@ void renderer_draw(Renderer *r, const RenderInput *in)
             update_draw_rain(r, in->weather.rain_intensity, in->dt_s);
             update_draw_snow(r, in->weather.snow_intensity, in->dt_s);
             r->shimmer_time += in->dt_s;
-            draw_heat_shimmer(scene_bounds(sc), in->block_temp_c, r->shimmer_time);
+            draw_heat_shimmer(scene_bb, in->block_temp_c, r->shimmer_time);
 
             if (in->gizmo) gizmo_draw(in->gizmo, sc, cam, in->mode);
         EndMode3D();

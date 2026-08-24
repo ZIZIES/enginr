@@ -19,6 +19,7 @@ void app_init(AppState *app)
     gizmo_init(&app->gizmo);
     viewcam_init(&app->cam);
     renderer_init(&app->renderer);
+    exhaust_init(&app->exhaust);
 
     app->view_mode          = (app->settings.view_mode == 1) ? VIEW_2D : VIEW_3D;
     app->renderer.show_grid = app->settings.show_grid;
@@ -53,6 +54,22 @@ void app_init(AppState *app)
     app->combustion_ready        = false;
     app_update_combustion(app);
 
+    memset(&app->balance, 0, sizeof(app->balance));
+    memset(&app->validity, 0, sizeof(app->validity));
+    memset(app->rod_stress_fraction, 0, sizeof(app->rod_stress_fraction));
+    memset(&app->dyno, 0, sizeof(app->dyno));
+    app->dyno_ready     = false;
+    app->dyno_rpm_min   = 1000.0f;
+    app->dyno_rpm_max   = 8000.0f;
+    app->overlay_mode      = OVERLAY_NONE;
+    app->cutaway_enabled   = false;
+    app->cutaway_position  = 0.5f;
+    app->explode_factor    = 0.0f;
+    app->failed            = false;
+    app->fail_cylinder     = -1;
+    app->fail_rod_index    = -1;
+    app->fail_piston_index = -1;
+
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
     app->drag_def         = -1;
@@ -78,6 +95,7 @@ void app_shutdown(AppState *app)
     app->settings.layout_valid = true;
     settings_save(&app->settings);
 
+    exhaust_shutdown(&app->exhaust);
     renderer_shutdown(&app->renderer);
     undo_free(&app->undo);
 }
@@ -104,6 +122,7 @@ void app_sim_reset(AppState *app)
     app->thermal_history_count = 0;
     app->thermal_history_pos   = 0;
     app->thermal_history_accum = 0.0;
+    app_clear_failure(app);
     app_status(app, "Simulation reset");
 }
 
@@ -311,6 +330,221 @@ void app_update_thermal(AppState *app, float dt_s)
         app->water_ingested -= (double)dt_s * 0.05;
         if (app->water_ingested < 0.0) app->water_ingested = 0.0;
     }
+}
+
+/* --------------------------------------------------------------- analysis */
+
+void app_update_analysis(AppState *app)
+{
+    balance_compute(&app->engine, (double)app->rpm, &app->balance);
+    validity_check(&app->scene, &app->engine, (double)app->rpm, (int)app->ignition_mode, &app->validity);
+}
+
+/* ------------------------------------------------------------------ loads */
+
+/* A simplified estimate of the rod/piston assembly's velocity at the
+ * instant of failure: the crank pin's own tangential speed (omega * throw
+ * radius), directed tangent to its circular path about the crank axis at
+ * the current angle. This is not a rigid-body dynamics solve -- there is
+ * no such solver in this renderer -- just enough real motion (the actual
+ * speed the pin was moving at) to throw the broken assembly outward and
+ * let gravity arc it back down convincingly. */
+static Vector3 estimate_pin_velocity(const CylinderModel *cy, double crank_angle, double rpm)
+{
+    double omega = rpm * 2.0 * ENGINR_PI / 60.0;              /* rad/s   */
+    double r_cm  = cy->kin.stroke_mm * 0.5 * MM_TO_WORLD;     /* throw radius, world units */
+    double theta = (crank_angle + cy->kin.phase_deg) * (ENGINR_PI / 180.0);
+
+    double speed = omega * r_cm;
+    /* Tangent to the crank pin's circle in the Y-Z plane (the plane the
+     * crank rotates in, since the crank's own axis is world X). */
+    Vector3 v = { 0.0f, (float)(-speed * sin(theta)), (float)(speed * cos(theta)) };
+    /* A bit of outward, upward bias so the failure reads as something
+     * bursting free rather than merely sliding along the same circle. */
+    v.y += (float)(speed * 0.6);
+    return v;
+}
+
+static void trigger_failure(AppState *app, int cylinder)
+{
+    const CylinderModel *cy = &app->engine.cyl[cylinder];
+    if (cy->rod_index < 0) return;
+
+    app->failed          = true;
+    app->fail_cylinder    = cylinder;
+    app->fail_rod_index   = cy->rod_index;
+    app->fail_piston_index = cy->piston_index;
+    app->fail_sim_time    = app->sim_time;
+
+    /* Sever the rod from the crank -- the piston stays linked to the rod,
+     * so it rides along for the same reason it always followed the rod's
+     * position, just now the rod itself is free rather than jointed. The
+     * joint is snapshotted first so a reset can restore it exactly rather
+     * than guessing which journal a since-flown-away rod used to sit on. */
+    app->fail_saved_link = app->scene.parts[cy->rod_index].link;
+    scene_unlink(&app->scene, cy->rod_index);
+
+    Vector3 v = estimate_pin_velocity(cy, app->crank_angle, (double)app->rpm);
+    app->fail_rod_vel    = v;
+    app->fail_piston_vel = v;
+    app->fail_rod_angvel    = (Vector3){ 420.0f, 260.0f, 180.0f };
+    app->fail_piston_angvel = (Vector3){ -300.0f, 190.0f, -240.0f };
+
+    app_sim_pause(app);
+    app_status(app, "Rod let go on cylinder %d: stress exceeded the material's yield", cylinder + 1);
+}
+
+/* Simple ballistic flight for whatever just broke free: straight-line
+ * velocity plus gravity, and a fixed tumble -- exactly the same spirit as
+ * the failure velocity estimate above, not a physics engine. */
+static void advance_failed_part(Scene *s, int index, Vector3 *vel, Vector3 ang_vel, float dt)
+{
+    if (index < 0 || index >= s->count) return;
+    vel->y -= 9.81f * MM_TO_WORLD * 1000.0f * dt;   /* g, converted to world units/s^2 */
+    s->parts[index].pos.x += vel->x * dt;
+    s->parts[index].pos.y += vel->y * dt;
+    s->parts[index].pos.z += vel->z * dt;
+    s->parts[index].rot.x += ang_vel.x * dt;
+    s->parts[index].rot.y += ang_vel.y * dt;
+    s->parts[index].rot.z += ang_vel.z * dt;
+}
+
+void app_advance_failure(AppState *app, float dt_s)
+{
+    if (!app->failed) return;
+    if (dt_s > 0.05f) dt_s = 0.05f;
+    advance_failed_part(&app->scene, app->fail_rod_index, &app->fail_rod_vel, app->fail_rod_angvel, dt_s);
+    scene_resolve_links(&app->scene);   /* pulls the still-linked piston along with the rod's new position */
+}
+
+/* --------------------------------------------------------------- overlays */
+
+/* A physically motivated, if simplified, per-part temperature estimate for
+ * the heat map: everything is thermally coupled to either the block/
+ * coolant loop, the incoming air, or the outgoing exhaust gas, and this
+ * just picks the right one (and how close to it) for each part id rather
+ * than painting the whole engine one flat colour. */
+static float estimate_part_temp_c(const AppState *app, const PartInstance *p)
+{
+    const PartDef *d = part_inst_def(p);
+    if (!d) return (float)app->block_temp_c;
+
+    double block   = app->block_temp_c;
+    double intake  = app->atmo.temperature_c;
+    /* A little past exhaust valve opening, well into the hot blow-down gas
+     * rather than the cooler tail of the exhaust stroke. */
+    double exhaust = app->combustion_ready ? (app->cycle.t[150] - 273.15) : (block + 250.0);
+    if (exhaust < block) exhaust = block + 250.0;   /* combustion not solved yet: a sane placeholder */
+
+    if (strcmp(d->id, "exhaust_header") == 0) return (float)(intake + (exhaust - intake) * 0.92);
+    if (strcmp(d->id, "exhaust_pipe") == 0)   return (float)(intake + (exhaust - intake) * 0.55);
+    if (strcmp(d->id, "muffler") == 0)        return (float)(intake + (exhaust - intake) * 0.30);
+    if (strcmp(d->id, "exhaust_valve") == 0)  return (float)(intake + (exhaust - intake) * 0.60);
+    if (strcmp(d->id, "spark_plug") == 0)     return (float)(block + 70.0);
+    if (strcmp(d->id, "piston") == 0)         return (float)(block + 35.0);
+    if (strcmp(d->id, "cylinder_head") == 0 || strcmp(d->id, "cylinder_liner") == 0 ||
+        strcmp(d->id, "head_gasket") == 0)    return (float)(block + 12.0);
+
+    if (strstr(d->id, "intake") || strcmp(d->id, "throttle_body") == 0 ||
+        strcmp(d->id, "air_filter") == 0 || strcmp(d->id, "carburettor") == 0)
+        return (float)intake;
+
+    if (d->category == CAT_FUEL) return (float)intake;
+
+    /* Everything else -- block, rotating assembly, cooling system, the rest
+     * of the valvetrain, output components -- is thermally coupled to the
+     * block/coolant loop, which is exactly what the thermal model tracks. */
+    return (float)block;
+}
+
+void app_update_overlay_colors(AppState *app)
+{
+    for (int i = 0; i < app->scene.count; i++)
+        app->part_temp_c[i] = estimate_part_temp_c(app, &app->scene.parts[i]);
+}
+
+void app_update_loads(AppState *app)
+{
+    memset(app->rod_stress_fraction, 0, sizeof(app->rod_stress_fraction));
+    memset(app->part_stress, 0, sizeof(app->part_stress));
+    if (!app->combustion_ready) return;
+
+    const EngineModel *em = &app->engine;
+    double crank_worst = 0.0;
+
+    for (int c = 0; c < em->throw_count; c++) {
+        int ri = em->cyl[c].rod_index, pi = em->cyl[c].piston_index;
+        if (ri < 0 || pi < 0 || ri >= app->scene.count || pi >= app->scene.count) continue;
+        if (app->failed && c == app->fail_cylinder) continue;   /* already gone */
+
+        double theta_c = app->crank_angle - em->cyl[c].firing_deg;
+        while (theta_c < 0.0)    theta_c += 720.0;
+        while (theta_c >= 720.0) theta_c -= 720.0;
+        int idx = (int)(theta_c + 0.5);
+        if (idx < 0) idx = 0; if (idx > 720) idx = 720;
+        double p_cyl_kpa = app->cycle.p[idx];
+
+        SliderState st;
+        kin_solve(&em->cyl[c].kin, app->crank_angle, (double)app->rpm, &st);
+
+        const PartInstance *rod  = &app->scene.parts[ri];
+        const PartInstance *pist = &app->scene.parts[pi];
+        const PartDef *rod_def = part_inst_def(rod);
+
+        double beam_w = part_inst_param_by_key(rod, "beam_w", 22.0f);
+        double beam_t = part_inst_param_by_key(rod, "beam_t", 13.0f);
+        double cross  = loads_rod_cross_section_mm2(beam_w, beam_t);
+        double yield_mpa = material_info(rod_def->material)->yield_mpa;
+        double piston_mass = part_inst_mass(pist);
+
+        RodLoadResult rl;
+        loads_rod_instant(p_cyl_kpa, app->atmo_now.pressure_kpa, em->bore_mm,
+                          piston_mass, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
+
+        if (c < ENGINE_MAX_CYL) app->rod_stress_fraction[c] = rl.stress_fraction;
+        if (ri < SCENE_MAX_PARTS) app->part_stress[ri] = (float)rl.stress_fraction;
+        if (pi < SCENE_MAX_PARTS) app->part_stress[pi] = (float)rl.stress_fraction;
+        if (rl.stress_fraction > crank_worst) crank_worst = rl.stress_fraction;
+
+        if (!app->failed && app->sim_state == SIM_RUNNING && rl.stress_fraction > 1.0)
+            trigger_failure(app, c);
+    }
+
+    /* The crankshaft is one rigid part serving every throw, so colour it by
+     * whichever cylinder is loading it hardest right now. */
+    if (em->crank_index >= 0 && em->crank_index < SCENE_MAX_PARTS)
+        app->part_stress[em->crank_index] = (float)crank_worst;
+}
+
+void app_run_dyno_sweep(AppState *app, float rpm_min, float rpm_max)
+{
+    app->dyno_rpm_min = rpm_min;
+    app->dyno_rpm_max = rpm_max;
+    dyno_sweep(&app->cycle_in, app->engine.piston_count > 0 ? app->engine.piston_count : 1,
+              app->friction_multiplier, (double)rpm_min, (double)rpm_max, &app->dyno);
+    app->dyno_ready = true;
+    app_status(app, "Dyno sweep complete: %.0f Nm peak, %.1f kW peak",
+              app->dyno.points[app->dyno.peak_torque_idx].torque_nm,
+              app->dyno.points[app->dyno.peak_power_idx].power_kw);
+}
+
+void app_clear_failure(AppState *app)
+{
+    if (!app->failed) return;
+
+    /* Repair: put the joint back exactly as it was and pull the rod (and
+     * the piston still riding on it) back onto the crank. */
+    int ri = app->fail_rod_index;
+    if (ri >= 0 && ri < app->scene.count) {
+        app->scene.parts[ri].link = app->fail_saved_link;
+        scene_resolve_links(&app->scene);
+    }
+
+    app->failed = false;
+    app->fail_cylinder = -1;
+    app->fail_rod_index = app->fail_piston_index = -1;
+    app->fail_rod_vel = app->fail_piston_vel = (Vector3){ 0, 0, 0 };
+    memset(app->rod_stress_fraction, 0, sizeof(app->rod_stress_fraction));
 }
 
 /* Where the flash should sit for a given piston: a little above the wrist
@@ -567,7 +801,19 @@ void app_frame(AppState *app)
     engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
     app_update_combustion(app);
     app_update_thermal(app, GetFrameTime());
+    app_update_analysis(app);
+    app_update_loads(app);
+    app_update_overlay_colors(app);
     app_update_flashes(app);
+    exhaust_update(&app->exhaust, &app->engine, app->crank_angle, (double)app->rpm,
+                   app->sim_state == SIM_RUNNING && app->combustion_ready);
+
+    /* A rod that has already let go keeps tumbling in free flight instead
+     * of being posed by the crank -- engine_apply_pose() above still tries
+     * to move it via its old joint, but that joint was cleared the instant
+     * it failed, so scene_resolve_links() (called earlier this frame) no
+     * longer touches it and this is the only thing still moving it. */
+    app_advance_failure(app, GetFrameTime());
 
     /* 4. Render the scene offscreen at real device resolution so it stays
      *    sharp on a HiDPI display. */
@@ -592,6 +838,12 @@ void app_frame(AppState *app)
     in.ambient_temp_c = (float)app->atmo.temperature_c;
     in.block_temp_c   = (float)app->block_temp_c;
     in.dt_s           = GetFrameTime();
+    in.overlay_mode      = app->overlay_mode;
+    in.part_temp_c       = app->part_temp_c;
+    in.part_stress       = app->part_stress;
+    in.cutaway_enabled   = app->cutaway_enabled;
+    in.cutaway_position  = app->cutaway_position;
+    in.explode_factor    = app->explode_factor;
     renderer_draw(&app->renderer, &in);
 
     /* 5. Composite: scene underneath, ImGui on top. */

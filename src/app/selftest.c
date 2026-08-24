@@ -9,6 +9,13 @@
 #include "sim/fuel.h"
 #include "sim/atmosphere.h"
 #include "sim/thermal.h"
+#include "sim/balance.h"
+#include "sim/validity.h"
+#include "sim/dyno.h"
+#include "sim/loads.h"
+#include "audio/exhaust.h"
+#include "app/app.h"
+#include "app/presets.h"
 
 #include "raymath.h"
 #include <stdio.h>
@@ -1014,6 +1021,492 @@ static void test_rain_changes_block_temperature_curve(void)
           dry_slope, rain_slope);
 }
 
+/* ---------------------------------------------------------------- balance */
+
+static void test_balance_inline4(void)
+{
+    printf("balance: inline four\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("inline4")), "inline four preset builds");
+
+    EngineModel em;
+    engine_build(&s, &em);
+    check(em.piston_count == 4, "all four pistons present (got %d)", em.piston_count);
+
+    BalanceResult bal;
+    balance_compute(&em, 3000.0, &bal);
+
+    /* A symmetric 1-3-4-2-style inline four has each pair of cylinders
+     * exactly cancelling the other pair's primary force -- textbook
+     * "inline four is smooth" -- though the secondary harmonic famously
+     * does not cancel and is why a four still buzzes a little at the
+     * second order. */
+    check(bal.primary_force_n < 50.0, "primary force very nearly cancels (%.1f N)", bal.primary_force_n);
+    check(bal.secondary_force_n > 200.0,
+          "the secondary harmonic does not cancel on a four -- this is the classic residual buzz (%.1f N)",
+          bal.secondary_force_n);
+}
+
+static void test_balance_twins(void)
+{
+    printf("balance: 180 vs 360 degree twin\n");
+
+    Scene s180, s360;
+    scene_init(&s180);
+    scene_init(&s360);
+    check(preset_build(&s180, preset_index("inline2_180")), "180 twin preset builds");
+    check(preset_build(&s360, preset_index("inline2_360")), "360 twin preset builds");
+
+    EngineModel em180, em360;
+    engine_build(&s180, &em180);
+    engine_build(&s360, &em360);
+
+    BalanceResult b180, b360;
+    balance_compute(&em180, 3000.0, &b180);
+    balance_compute(&em360, 3000.0, &b360);
+
+    /* 180: pistons move opposite each other, so the force one throws
+     * cancels what the other throws -- but because they act at two
+     * different points along the crank, that same cancellation leaves a
+     * rocking couple behind instead. This is the textbook reason 180
+     * degree parallel twins are smooth in a dyno's load cell but still
+     * shake a rider's handlebars end to end. */
+    check(b180.primary_force_n < 50.0, "180 twin: primary force cancels (%.1f N)", b180.primary_force_n);
+    check(b180.primary_couple_nm > 20.0,
+          "180 twin: left with a real rocking couple instead (%.1f Nm)", b180.primary_couple_nm);
+
+    /* 360: both pistons rise and fall together, so the force adds instead
+     * of cancelling -- famously the buzzier engine to hold -- but because
+     * both throws push the same way at the same instant, there is no
+     * rocking couple. */
+    check(b360.primary_force_n > b180.primary_force_n * 5.0,
+          "360 twin: primary force adds instead of cancelling (%.1f N vs %.1f N for the 180)",
+          b360.primary_force_n, b180.primary_force_n);
+    check(b360.primary_couple_nm < 5.0,
+          "360 twin: no rocking couple, since both throws push the same way at once (%.1f Nm)",
+          b360.primary_couple_nm);
+
+    check(b360.roughness_index > b180.roughness_index,
+          "the 360 twin's single roughness figure reads higher than the 180's (%.0f vs %.0f)",
+          b360.roughness_index, b180.roughness_index);
+}
+
+/* --------------------------------------------------------------- validity */
+
+static void test_validity_complete_engine(void)
+{
+    printf("validity: a complete, correct engine\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("inline4")), "inline four preset builds");
+
+    EngineModel em;
+    engine_build(&s, &em);
+
+    ValidityReport r;
+    validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+
+    bool any_error = false;
+    for (int i = 0; i < r.count; i++) if (r.issues[i].severity == VALID_ERROR) any_error = true;
+    check(!any_error, "a complete stock inline four raises no errors");
+    check(r.worst != VALID_ERROR, "overall status is not red");
+    if (any_error) for (int i = 0; i < r.count; i++) printf("        %s\n", r.issues[i].message);
+}
+
+static void test_validity_catches_real_problems(void)
+{
+    printf("validity: catches real problems\n");
+
+    /* No crankshaft at all. */
+    {
+        Scene s; scene_init(&s);
+        scene_add(&s, part_def_index("cylinder_block"), (Vector3){ 0, 12, 0 });
+        EngineModel em; engine_build(&s, &em);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        check(r.worst == VALID_ERROR, "a block with no crankshaft is flagged red");
+    }
+
+    /* Crank and rod, but no piston: incomplete, should be an error via the
+     * engine model's own "runnable" flag. */
+    {
+        Scene s; scene_init(&s);
+        int crank = scene_add(&s, part_def_index("crankshaft"), (Vector3){ 0, 12, 0 });
+        (void)crank;
+        EngineModel em; engine_build(&s, &em);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        check(r.worst == VALID_ERROR, "a bare crankshaft with nothing attached is flagged red");
+    }
+
+    /* A complete engine but with the fuel system removed: build one, then
+     * strip every fuel-category part back out. */
+    {
+        Scene s; scene_init(&s);
+        check(preset_build(&s, preset_index("single")), "single preset builds");
+        for (int i = s.count - 1; i >= 0; i--) {
+            const PartDef *d = part_inst_def(&s.parts[i]);
+            if (d->category == CAT_FUEL) scene_remove(&s, i);
+        }
+        EngineModel em; engine_build(&s, &em);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        bool found = false;
+        for (int i = 0; i < r.count; i++)
+            if (r.issues[i].severity == VALID_ERROR && strstr(r.issues[i].message, "fuel")) found = true;
+        check(found, "removing the whole fuel system is caught as a red, fuel-specific error");
+    }
+
+    /* A complete engine but with every spark plug removed. */
+    {
+        Scene s; scene_init(&s);
+        check(preset_build(&s, preset_index("single")), "single preset builds (spark test)");
+        int plug_def = part_def_index("spark_plug");
+        for (int i = s.count - 1; i >= 0; i--)
+            if (s.parts[i].def == plug_def) scene_remove(&s, i);
+        EngineModel em; engine_build(&s, &em);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        bool found = false;
+        for (int i = 0; i < r.count; i++)
+            if (r.issues[i].severity == VALID_ERROR && strstr(r.issues[i].message, "spark")) found = true;
+        check(found, "removing the spark plug on a spark-ignition build is caught");
+
+        /* The same missing-plug build under compression ignition should not
+         * complain about ignition at all -- a diesel needs no spark. */
+        ValidityReport rd; validity_check(&s, &em, 3000.0, IGN_COMPRESSION, &rd);
+        bool complains_about_spark = false;
+        for (int i = 0; i < rd.count; i++)
+            if (strstr(rd.issues[i].message, "spark")) complains_about_spark = true;
+        check(!complains_about_spark, "compression ignition does not care that there is no spark plug");
+    }
+
+    /* A deck too short for the rotating assembly to clear: the piston
+     * crown ends up above the deck face at top dead centre, the same
+     * interference test_compression_ratio_geometry() steers clear of on
+     * purpose -- here it is the point. */
+    {
+        Scene s; scene_init(&s);
+        check(preset_build(&s, preset_index("single")), "single preset builds (collision test)");
+        int block_def = part_def_index("cylinder_block");
+        for (int i = 0; i < s.count; i++)
+            if (s.parts[i].def == block_def)
+                part_inst_set_param(&s.parts[i], part_inst_param_index(&s.parts[i], "deck"), 150.0f);
+        EngineModel em; engine_build(&s, &em);
+        check(em.deck_clearance_mm < 0.0,
+              "sanity: this geometry really does interfere (%.1f mm clearance)", em.deck_clearance_mm);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        bool found = false;
+        for (int i = 0; i < r.count; i++)
+            if (r.issues[i].severity == VALID_ERROR && strstr(r.issues[i].message, "hit the head")) found = true;
+        check(found, "a piston that reaches the head is reported as a red, specific error");
+    }
+
+    /* An ridiculously short rod. */
+    {
+        Scene s; scene_init(&s);
+        check(preset_build(&s, preset_index("single")), "single preset builds (rod ratio test)");
+        int rod_def = part_def_index("conrod");
+        for (int i = 0; i < s.count; i++) {
+            if (s.parts[i].def != rod_def) continue;
+            part_inst_set_param(&s.parts[i], part_inst_param_index(&s.parts[i], "length"), 65.0f);
+        }
+        EngineModel em; engine_build(&s, &em);
+        check(em.rod_ratio < 1.2, "sanity: rod/stroke really is short now (%.2f)", em.rod_ratio);
+        ValidityReport r; validity_check(&s, &em, 3000.0, IGN_SPARK, &r);
+        bool found = false;
+        for (int i = 0; i < r.count; i++)
+            if (r.issues[i].severity == VALID_ERROR && strstr(r.issues[i].message, "Rod/stroke")) found = true;
+        check(found, "a dangerously short rod/stroke ratio is reported as red");
+    }
+
+    /* Absurd rpm on an otherwise ordinary engine. */
+    {
+        Scene s; scene_init(&s);
+        check(preset_build(&s, preset_index("single")), "single preset builds (overrev test)");
+        EngineModel em; engine_build(&s, &em);
+        ValidityReport r; validity_check(&s, &em, 20000.0, IGN_SPARK, &r);
+        bool found = false;
+        for (int i = 0; i < r.count; i++)
+            if (r.issues[i].severity == VALID_ERROR && strstr(r.issues[i].message, "acceleration")) found = true;
+        check(found, "20,000 rpm on a road-going bottom end is reported as a red acceleration error");
+    }
+}
+
+/* ------------------------------------------------------------------ dyno */
+
+static void test_dyno_sweep_shape(void)
+{
+    printf("dyno sweep\n");
+
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+
+    DynoResult d;
+    dyno_sweep(&ci, 4, 1.0, 1500.0, 7000.0, &d);
+
+    check(d.count == DYNO_MAX_POINTS, "sweep produced a full set of points (%d)", d.count);
+
+    int positive_torque = 0, positive_power = 0;
+    for (int i = 0; i < d.count; i++) {
+        if (d.points[i].torque_nm > 0.0) positive_torque++;
+        if (d.points[i].power_kw > 0.0) positive_power++;
+    }
+    check(positive_torque > d.count * 9 / 10, "torque is positive across almost the whole sweep (%d/%d)",
+          positive_torque, d.count);
+    check(positive_power > d.count * 9 / 10, "power is positive across almost the whole sweep (%d/%d)",
+          positive_power, d.count);
+
+    /* Power = torque * angular speed, so at a flat or falling torque curve
+     * power still keeps climbing with rpm for a while -- its peak should
+     * never land at a lower rpm than torque's peak on a naturally
+     * aspirated engine like this one. */
+    check(d.points[d.peak_power_idx].rpm >= d.points[d.peak_torque_idx].rpm - 1.0,
+          "power peaks at the same rpm as torque or higher (torque peak %.0f rpm, power peak %.0f rpm)",
+          d.points[d.peak_torque_idx].rpm, d.points[d.peak_power_idx].rpm);
+
+    /* And it should be a real curve, not a flat line -- torque somewhere
+     * in the middle of the range should differ from both ends. */
+    double t_low = d.points[0].torque_nm;
+    double t_mid = d.points[d.count / 2].torque_nm;
+    double t_high = d.points[d.count - 1].torque_nm;
+    check(fabs(t_mid - t_low) > 1.0 || fabs(t_mid - t_high) > 1.0,
+          "torque actually varies across the sweep (%.1f -> %.1f -> %.1f Nm)", t_low, t_mid, t_high);
+
+    check(d.points[d.peak_torque_idx].torque_nm >= t_low && d.points[d.peak_torque_idx].torque_nm >= t_high,
+          "the recorded torque peak really is the highest value in the sweep");
+    check(d.points[d.peak_power_idx].power_kw >= d.points[0].power_kw &&
+          d.points[d.peak_power_idx].power_kw >= d.points[d.count - 1].power_kw,
+          "the recorded power peak really is the highest value in the sweep");
+}
+
+/* ----------------------------------------------------------------- loads */
+
+static void test_rod_loads(void)
+{
+    printf("rod loads\n");
+
+    double bore = 86.0, cross = loads_rod_cross_section_mm2(22.0, 13.0);
+    double yield_mpa = material_info(MAT_FORGED_STEEL)->yield_mpa;
+    check(yield_mpa > 300.0, "forged steel rod yield is a real, substantial number (%.0f MPa)", yield_mpa);
+
+    /* Just after ignition, near TDC: high cylinder pressure, small rod
+     * tilt, the classic worst-case instant for a rod. */
+    RodLoadResult hot;
+    loads_rod_instant(/*p_cyl_kpa*/ 6000.0, /*p_crankcase*/ 100.0, bore,
+                      /*piston_mass*/ 0.6, /*piston_accel*/ 4000.0,
+                      /*tilt*/ 2.0, cross, yield_mpa, &hot);
+
+    /* Mid-exhaust stroke: near-atmospheric cylinder pressure, modest
+     * inertia, a much gentler moment for the same rod. */
+    RodLoadResult mild;
+    loads_rod_instant(/*p_cyl_kpa*/ 105.0, /*p_crankcase*/ 100.0, bore,
+                      /*piston_mass*/ 0.6, /*piston_accel*/ 500.0,
+                      /*tilt*/ 10.0, cross, yield_mpa, &mild);
+
+    check(hot.stress_mpa > mild.stress_mpa * 3.0,
+          "the instant just after ignition is far more heavily loaded than mid-exhaust-stroke (%.0f vs %.0f MPa)",
+          hot.stress_mpa, mild.stress_mpa);
+    check(hot.stress_fraction < 1.0, "a normal 60 bar firing pulse does not already exceed the rod's yield (%.2f)",
+          hot.stress_fraction);
+    check(hot.force_n < 0.0, "combustion drives the rod into compression, the sign convention this reports as negative");
+
+    /* A genuinely destructive detonation spike should clear yield outright.
+     * 200 bar alone (the "hot" case above, scaled up) is not enough for a
+     * properly sized forged rod -- real rods do carry a safety margin at
+     * merely "very high" pressure -- so this pushes into territory no
+     * engine survives for long, at the same modest piston acceleration as
+     * the "hot" case above (piling on an enormous acceleration figure at
+     * the same time very nearly cancels the pressure term instead of
+     * compounding it, since the rod's job is to supply whatever is left
+     * after inertia has taken its share of the gas force -- accurately
+     * modelling why a strong over-rev with a healthy mixture is not
+     * actually the worst case; a strong over-rev *with detonation* is,
+     * and that shows up here as pressure alone). */
+    RodLoadResult violent;
+    loads_rod_instant(40000.0, 100.0, bore, 0.6, 4000.0, 2.0, cross, yield_mpa, &violent);
+    check(violent.stress_fraction > 1.0,
+          "a genuinely destructive detonation spike exceeds the rod's yield (%.2f)",
+          violent.stress_fraction);
+
+    /* Cross-section obviously has to matter: a skinnier rod beam is
+     * weaker at the same load. */
+    double thin_cross = loads_rod_cross_section_mm2(10.0, 6.0);
+    RodLoadResult thin;
+    loads_rod_instant(6000.0, 100.0, bore, 0.6, 4000.0, 2.0, thin_cross, yield_mpa, &thin);
+    check(thin.stress_fraction > hot.stress_fraction, "a thinner rod beam sees more stress under the same load");
+}
+
+/* ---------------------------------------------------------------- failure */
+
+/* Builds just enough AppState to drive the combustion/loads pipeline
+ * headlessly, the same minimal set --report uses in main.c: no renderer,
+ * no window, since none of that is touched by app_update_combustion() or
+ * app_update_loads(). */
+static void setup_headless_app(AppState *app, const char *preset_id)
+{
+    memset(app, 0, sizeof(*app));
+    scene_init(&app->scene);
+    check(preset_build(&app->scene, preset_index(preset_id)), "%s preset builds for the failure test", preset_id);
+
+    app->fuel_index            = fuel_index("gasoline");
+    app->ignition_mode          = IGN_SPARK;
+    app->lambda                 = 1.0f;
+    app->volumetric_efficiency  = 0.85f;
+    app->spark_advance_deg      = 16.0f;
+    atmosphere_defaults(&app->atmo);
+    app->block_temp_c = app->atmo.temperature_c;
+    app->sim_state = SIM_RUNNING;
+
+    engine_build(&app->scene, &app->engine);
+}
+
+static void test_failure_does_not_trigger_normally(void)
+{
+    printf("failure: does not trigger at a sane rpm\n");
+    AppState app;
+    setup_headless_app(&app, "single");
+
+    app.rpm = 3000.0f;
+    for (int deg = 0; deg < 720; deg += 5) {
+        app.crank_angle = (double)(deg % 720);
+        app_update_combustion(&app);
+        app_update_loads(&app);
+    }
+    check(!app.failed, "a normal engine at 3000 rpm never trips the failure check across a full cycle");
+}
+
+static void test_failure_triggers_on_overrev(void)
+{
+    printf("failure: over-rev breaks a rod\n");
+    AppState app;
+    setup_headless_app(&app, "single");
+
+    int rod_index = app.engine.cyl[0].rod_index;
+    check(rod_index >= 0, "sanity: the single has a rod attached");
+    unsigned rod_uid = app.scene.parts[rod_index].uid;
+    check(app.scene.parts[rod_index].link.parent_uid != 0, "sanity: the rod starts out jointed to the crank");
+
+    app.rpm = 30000.0f;   /* well past where the self test earlier found this rod's rod exceeds yield */
+    bool triggered = false;
+    for (int deg = 0; deg < 720 && !triggered; deg += 2) {
+        app.crank_angle = (double)(deg % 720);
+        app_update_combustion(&app);
+        app_update_loads(&app);
+        if (app.failed) triggered = true;
+    }
+
+    check(triggered, "a genuine over-rev trips the failure check within one cycle");
+    check(app.sim_state == SIM_PAUSED, "the failure pauses the simulation automatically");
+    check(rod_index >= 0 && app.scene.parts[rod_index].uid == rod_uid,
+          "the failed rod is still the same scene part, not removed");
+    check(app.scene.parts[rod_index].link.parent_uid == 0,
+          "the failed rod's joint to the crank is actually severed");
+    check(app.fail_rod_index == rod_index, "the app records which part failed");
+
+    /* And it should actually move under its own free flight from here. */
+    Vector3 before = app.scene.parts[rod_index].pos;
+    for (int i = 0; i < 30; i++) app_advance_failure(&app, 1.0f / 60.0f);
+    Vector3 after = app.scene.parts[rod_index].pos;
+    check(Vector3Distance(before, after) > 0.5f, "the broken rod actually flies somewhere over half a second");
+
+    /* Repair via app_clear_failure() (what a simulation reset calls). */
+    app_clear_failure(&app);
+    check(!app.failed, "app_clear_failure() clears the failed flag");
+    check(app.scene.parts[rod_index].link.parent_uid != 0, "the rod is rejointed to the crank");
+    scene_resolve_links(&app.scene);
+    ResolvedMount pm, cm;
+    bool pm_ok = part_inst_find_mount(&app.scene.parts[app.engine.crank_index],
+                                      app.scene.parts[rod_index].link.parent_mount_def,
+                                      app.scene.parts[rod_index].link.parent_mount_copy, &pm);
+    bool cm_ok = part_inst_find_mount(&app.scene.parts[rod_index],
+                                      app.scene.parts[rod_index].link.my_mount_def,
+                                      app.scene.parts[rod_index].link.my_mount_copy, &cm);
+    check(pm_ok && cm_ok && Vector3Distance(pm.pos, cm.pos) < 0.01f,
+          "after repair the rod's big end sits exactly back on the crank pin");
+}
+
+/* -------------------------------------------------------------- exhaust */
+
+typedef struct FireEvent { double deg; int cyl; } FireEvent;
+
+/* Sweeps two full 720 degree cycles at a fixed rpm and records every
+ * cylinder-firing event exhaust_update() detects, in crank-degree order.
+ * `ex.ready` is left false, so this never touches a real audio device --
+ * the firing detector itself is plain crank-angle math and runs either
+ * way, which is exactly what makes it fair to test headlessly. */
+static int record_fire_events(const char *preset_id, double rpm, FireEvent *out, int max)
+{
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index(preset_id)), "%s preset builds for the exhaust test", preset_id);
+
+    EngineModel em;
+    engine_build(&s, &em);
+
+    ExhaustSynth ex;
+    memset(&ex, 0, sizeof(ex));
+
+    unsigned prev_count[ENGINE_MAX_CYL];
+    memset(prev_count, 0, sizeof(prev_count));
+
+    int n = 0;
+    for (double deg = 0.0; deg <= 1440.0 && n < max; deg += 0.5) {
+        exhaust_update(&ex, &em, fmod(deg, 720.0), rpm, true);
+        for (int c = 0; c < em.throw_count && n < max; c++) {
+            if (ex.fire_count[c] != prev_count[c]) {
+                out[n].deg = deg;
+                out[n].cyl = c;
+                n++;
+                prev_count[c] = ex.fire_count[c];
+            }
+        }
+    }
+    return n;
+}
+
+static void test_exhaust_fires_each_cylinder_once_per_cycle(void)
+{
+    printf("exhaust: fires each cylinder once per 720 degrees\n");
+    FireEvent events[16];
+    int n = record_fire_events("inline4", 3000.0, events, 16);
+
+    int count[ENGINE_MAX_CYL] = { 0 };
+    for (int i = 0; i < n; i++) count[events[i].cyl]++;
+
+    check(n == 8, "inline4 fires 8 times total across two full cycles (4 cyl x 2)");
+    for (int c = 0; c < 4; c++)
+        check(count[c] == 2, "cylinder %d fires exactly twice across two full cycles", c);
+}
+
+static void test_exhaust_180_vs_360_twin_rhythm_differs(void)
+{
+    printf("exhaust: 180 and 360 degree twins fire on different rhythms\n");
+
+    FireEvent ev180[8], ev360[8];
+    int n180 = record_fire_events("inline2_180", 3000.0, ev180, 8);
+    int n360 = record_fire_events("inline2_360", 3000.0, ev360, 8);
+
+    check(n180 == 4, "the 180-twin fires 4 times across two full cycles (2 cyl x 2)");
+    check(n360 == 4, "the 360-twin fires 4 times across two full cycles (2 cyl x 2)");
+    if (n180 != 4 || n360 != 4) return;
+
+    double gap180[3], gap360[3];
+    for (int i = 0; i < 3; i++) {
+        gap180[i] = ev180[i + 1].deg - ev180[i].deg;
+        gap360[i] = ev360[i + 1].deg - ev360[i].deg;
+    }
+
+    bool gaps180_even = fabs(gap180[0] - gap180[1]) < 2.0 && fabs(gap180[1] - gap180[2]) < 2.0;
+    bool gaps360_even = fabs(gap360[0] - gap360[1]) < 2.0 && fabs(gap360[1] - gap360[2]) < 2.0;
+
+    check(!gaps180_even, "180-twin firing intervals are uneven (%.0f, %.0f, %.0f deg apart) -- the 'uneven' twin note",
+          gap180[0], gap180[1], gap180[2]);
+    check(gaps360_even, "360-twin firing intervals are even (%.0f, %.0f, %.0f deg apart) -- the smooth twin note",
+          gap360[0], gap360[1], gap360[2]);
+}
+
+/* ------------------------------------------------------------------ main */
+
+/* ------------------------------------------------------------------ main */
+
 /* ------------------------------------------------------------------ main */
 
 /* ------------------------------------------------------------------ main */
@@ -1045,6 +1538,16 @@ int selftest_run(void)
     test_water_ingestion_detection();
     test_ambient_temp_raises_power();
     test_rain_changes_block_temperature_curve();
+    test_balance_inline4();
+    test_balance_twins();
+    test_validity_complete_engine();
+    test_validity_catches_real_problems();
+    test_dyno_sweep_shape();
+    test_rod_loads();
+    test_failure_does_not_trigger_normally();
+    test_failure_triggers_on_overrev();
+    test_exhaust_fires_each_cylinder_once_per_cycle();
+    test_exhaust_180_vs_360_twin_rhythm_differs();
 
     printf("----------------\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail;
