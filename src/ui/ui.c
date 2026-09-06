@@ -1278,6 +1278,9 @@ static void panel_help(AppState *app)
         igBulletText("%s", "Drag a part from the Part Library onto the viewport to place it");
         igBulletText("%s", "Drag it near a compatible mount point and it snaps into place");
         igBulletText("%s", "Click to select; the Inspector's sliders edit the selected part live");
+        igBulletText("%s", "Shift-click to add parts to the selection -- the handles move all of them");
+        igBulletText("%s", "Dragging an attached part pulls it off once it is clear of its mount; "
+                           "let go before that and it snaps back on");
         igBulletText("%s", "W: move tool   E: rotate tool");
         igBulletText("%s", MOD "+D: duplicate   Del: delete   " MOD "+A: select all");
         igBulletText("%s", MOD "+Z / " MOD "+Shift+Z: undo / redo");

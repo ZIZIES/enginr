@@ -80,9 +80,8 @@ void app_init(AppState *app)
     app->viewport_hovered = false;
     app->drag_def         = -1;
     app->drag_link_active = false;
-    app->drag_link_part   = -1;
     app->drag_broke_free  = false;
-    memset(&app->drag_link_saved, 0, sizeof(app->drag_link_saved));
+    memset(app->drag_link_saved, 0, sizeof(app->drag_link_saved));
     app->ghost_active     = false;
     app->snap_valid       = false;
     app->show_about       = false;
@@ -886,63 +885,92 @@ static void update_library_drag(AppState *app)
 
 /* ------------------------------------------------------- joint dragging */
 
-/* True when this snap is the very joint the current drag is trying to get
- * out of -- the one that has to be ignored, or the part can never leave. */
-static bool snap_is_the_old_joint(const AppState *app, const SnapResult *sr)
+/* True when this snap is the very joint `part_index` is being pulled off
+ * -- the one that has to be ignored, or the part can never leave. */
+static bool snap_is_the_old_joint(const AppState *app, int part_index, const SnapResult *sr)
 {
-    if (app->drag_link_saved.parent_uid == 0) return false;
+    const PartLink *saved = &app->drag_link_saved[part_index];
+    if (saved->parent_uid == 0) return false;
     if (sr->target_part < 0 || sr->target_part >= app->scene.count) return false;
-    return app->scene.parts[sr->target_part].uid == app->drag_link_saved.parent_uid &&
-           sr->target_def  == app->drag_link_saved.parent_mount_def &&
-           sr->target_copy == app->drag_link_saved.parent_mount_copy;
+    return app->scene.parts[sr->target_part].uid == saved->parent_uid &&
+           sr->target_def  == saved->parent_mount_def &&
+           sr->target_copy == saved->parent_mount_copy;
 }
 
-void app_drag_joint_update(AppState *app, int part_index, DragPhase phase)
+/* Is the part this joint hangs off also being dragged? If so the joint is
+ * internal to the selection: both ends move together, so it holds. */
+static bool parent_is_in_selection(const Scene *s, int child_index)
 {
+    unsigned parent = s->parts[child_index].link.parent_uid;
+    if (parent == 0) return false;
+    int pi = scene_index_of_uid(s, parent);
+    return pi >= 0 && s->selected[pi];
+}
+
+void app_drag_joint_update(AppState *app, DragPhase phase)
+{
+    Scene *s = &app->scene;
+
     if (phase == DRAG_END) {
-        int idx = app->drag_link_part;
-        /* Released short of the breakaway, still holding nothing: the
-         * joint wins and the part goes back exactly where it was, rather
+        /* Released short of the breakaway and still holding nothing: the
+         * joints win and everything goes back exactly where it was, rather
          * than an assembly quietly coming apart on a stray nudge. */
-        if (idx >= 0 && idx < app->scene.count &&
-            !app->drag_broke_free &&
-            app->scene.parts[idx].link.parent_uid == 0 &&
-            app->drag_link_saved.parent_uid != 0) {
-            app->scene.parts[idx].link = app->drag_link_saved;
-            scene_resolve_links(&app->scene);
+        if (!app->drag_broke_free) {
+            bool restored = false;
+            for (int i = 0; i < s->count; i++) {
+                if (app->drag_link_saved[i].parent_uid == 0) continue;
+                if (s->parts[i].link.parent_uid != 0) continue;   /* it found a new home */
+                s->parts[i].link = app->drag_link_saved[i];
+                restored = true;
+            }
+            if (restored) scene_resolve_links(s);
         }
         app->drag_link_active = false;
         app->drag_broke_free  = false;
-        app->drag_link_part   = -1;
-        memset(&app->drag_link_saved, 0, sizeof(app->drag_link_saved));
+        memset(app->drag_link_saved, 0, sizeof(app->drag_link_saved));
         return;
     }
 
-    if (part_index < 0 || part_index >= app->scene.count) return;
-    PartInstance *p = &app->scene.parts[part_index];
-
     if (phase == DRAG_BEGIN) {
+        memset(app->drag_link_saved, 0, sizeof(app->drag_link_saved));
         app->drag_link_active    = true;
-        app->drag_link_part      = part_index;
-        app->drag_link_saved     = p->link;
-        app->drag_link_start_pos = p->pos;
-        /* A part that was already loose has nothing to break out of, so it
-         * snaps freely from the first frame, exactly as it always did. */
-        app->drag_broke_free     = (p->link.parent_uid == 0);
+        app->drag_link_start_pos = scene_selection_centre(s);
+
+        int held = 0;
+        for (int i = 0; i < s->count; i++) {
+            if (!s->selected[i]) continue;
+            if (s->parts[i].link.parent_uid == 0) continue;
+            if (parent_is_in_selection(s, i)) continue;
+            app->drag_link_saved[i] = s->parts[i].link;
+            held++;
+        }
+        /* Nothing bolted to anything outside the selection means there is
+         * nothing to break out of: snap freely from the first frame, the
+         * way a loose part always has. */
+        app->drag_broke_free = (held == 0);
     }
 
     if (!app->drag_broke_free &&
-        Vector3Distance(p->pos, app->drag_link_start_pos) > DETACH_BREAKAWAY)
+        Vector3Distance(scene_selection_centre(s), app->drag_link_start_pos) > DETACH_BREAKAWAY)
         app->drag_broke_free = true;
 
-    /* The part follows the pointer for as long as the drag runs, and
-     * anything it passes near can claim it -- except the mount it is being
-     * pulled off, until it is properly clear of that. */
-    scene_unlink(&app->scene, part_index);
-    SnapResult sr = scene_find_snap(&app->scene, p, part_index, SNAP_RADIUS);
-    if (sr.found && (app->drag_broke_free || !snap_is_the_old_joint(app, &sr))) {
+    /* Every frame, hold open the joints that cross out of the selection,
+     * so the per-frame scene_resolve_links() cannot haul the selection
+     * back onto them mid-drag. */
+    for (int i = 0; i < s->count; i++)
+        if (app->drag_link_saved[i].parent_uid != 0) scene_unlink(s, i);
+
+    /* Snapping onto something new is a single-part move: with a group
+     * there is no one part whose mount should decide where the whole
+     * selection lands. */
+    if (scene_selection_count(s) != 1 || s->active < 0) return;
+
+    int a = s->active;
+    PartInstance *p = &s->parts[a];
+    SnapResult sr = scene_find_snap(s, p, a, SNAP_RADIUS);
+    if (sr.found && (app->drag_broke_free || !snap_is_the_old_joint(app, a, &sr))) {
         p->pos = Vector3Add(p->pos, sr.offset);
-        scene_link(&app->scene, part_index, &sr);
+        scene_link(s, a, &sr);
         app->snap = sr;
         app->snap_valid = true;
     }
@@ -959,14 +987,10 @@ static void update_viewport_interaction(AppState *app)
 
     /* While a single part is being slid around, let it grab a mount point. */
     app->snap_valid = false;
-    bool dragging_one = app->gizmo.dragging && app->gizmo.mode == GIZMO_TRANSLATE &&
-                        scene_selection_count(&app->scene) == 1 && app->scene.active >= 0;
-    if (dragging_one) {
-        app_drag_joint_update(app, app->scene.active,
-                              app->drag_link_active ? DRAG_MOVE : DRAG_BEGIN);
-    } else if (app->drag_link_active) {
-        app_drag_joint_update(app, app->scene.active, DRAG_END);
-    }
+    bool sliding = app->gizmo.dragging && app->gizmo.mode == GIZMO_TRANSLATE &&
+                   scene_selection_count(&app->scene) > 0;
+    if (sliding)                     app_drag_joint_update(app, app->drag_link_active ? DRAG_MOVE : DRAG_BEGIN);
+    else if (app->drag_link_active)  app_drag_joint_update(app, DRAG_END);
 
     if (committed) app_commit(app, app->gizmo.mode == GIZMO_ROTATE ? "Rotate" : "Move");
 

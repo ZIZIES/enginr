@@ -182,12 +182,16 @@ typedef struct AppState {
      * So a drag on a jointed part behaves like a magnet: the part comes
      * free and follows the pointer, its old mount stays off the table
      * until the part has been pulled clear of it, and letting go short of
-     * that snaps it back where it was. */
-    bool     drag_link_active;      /* a translate drag owns the joint below */
-    int      drag_link_part;        /* which part, so releasing finds it again */
-    PartLink drag_link_saved;       /* the joint the part had when it started */
-    Vector3  drag_link_start_pos;
+     * that snaps it back where it was.
+     *
+     * Joints *inside* the selection are left alone, so parts dragged
+     * together stay assembled -- shift-click a piston and its rod and the
+     * pair comes off the crank as one piece. Only joints that cross out
+     * of the selection have to let go. */
+    bool     drag_link_active;
+    Vector3  drag_link_start_pos;   /* selection centre when the drag began   */
     bool     drag_broke_free;
+    PartLink drag_link_saved[SCENE_MAX_PARTS];  /* per part; parent_uid 0 = not ours */
 
     /* Dragging a part out of the library ------------------------------ */
     int          drag_def;      /* catalogue index, -1 when idle */
@@ -314,10 +318,11 @@ typedef enum DragPhase {
     DRAG_END          /* the frame it was released                      */
 } DragPhase;
 
-/* Runs the magnet rules above for the part being translated. Split out of
- * the viewport input handling so it can be driven straight from the self
- * test, with positions set by hand instead of by a mouse. */
-void app_drag_joint_update(AppState *app, int part_index, DragPhase phase);
+/* Runs the magnet rules above over the current selection while a translate
+ * drag is in progress. Split out of the viewport input handling so it can
+ * be driven straight from the self test, with positions set by hand
+ * instead of by a mouse. */
+void app_drag_joint_update(AppState *app, DragPhase phase);
 
 /* ------------------------------------------- projects, export, case gen --
  * The *_dialog functions just arm app->file_dialog (ui.c draws it and
