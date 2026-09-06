@@ -79,6 +79,10 @@ void app_init(AppState *app)
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
     app->drag_def         = -1;
+    app->drag_link_active = false;
+    app->drag_link_part   = -1;
+    app->drag_broke_free  = false;
+    memset(&app->drag_link_saved, 0, sizeof(app->drag_link_saved));
     app->ghost_active     = false;
     app->snap_valid       = false;
     app->show_about       = false;
@@ -880,6 +884,70 @@ static void update_library_drag(AppState *app)
     }
 }
 
+/* ------------------------------------------------------- joint dragging */
+
+/* True when this snap is the very joint the current drag is trying to get
+ * out of -- the one that has to be ignored, or the part can never leave. */
+static bool snap_is_the_old_joint(const AppState *app, const SnapResult *sr)
+{
+    if (app->drag_link_saved.parent_uid == 0) return false;
+    if (sr->target_part < 0 || sr->target_part >= app->scene.count) return false;
+    return app->scene.parts[sr->target_part].uid == app->drag_link_saved.parent_uid &&
+           sr->target_def  == app->drag_link_saved.parent_mount_def &&
+           sr->target_copy == app->drag_link_saved.parent_mount_copy;
+}
+
+void app_drag_joint_update(AppState *app, int part_index, DragPhase phase)
+{
+    if (phase == DRAG_END) {
+        int idx = app->drag_link_part;
+        /* Released short of the breakaway, still holding nothing: the
+         * joint wins and the part goes back exactly where it was, rather
+         * than an assembly quietly coming apart on a stray nudge. */
+        if (idx >= 0 && idx < app->scene.count &&
+            !app->drag_broke_free &&
+            app->scene.parts[idx].link.parent_uid == 0 &&
+            app->drag_link_saved.parent_uid != 0) {
+            app->scene.parts[idx].link = app->drag_link_saved;
+            scene_resolve_links(&app->scene);
+        }
+        app->drag_link_active = false;
+        app->drag_broke_free  = false;
+        app->drag_link_part   = -1;
+        memset(&app->drag_link_saved, 0, sizeof(app->drag_link_saved));
+        return;
+    }
+
+    if (part_index < 0 || part_index >= app->scene.count) return;
+    PartInstance *p = &app->scene.parts[part_index];
+
+    if (phase == DRAG_BEGIN) {
+        app->drag_link_active    = true;
+        app->drag_link_part      = part_index;
+        app->drag_link_saved     = p->link;
+        app->drag_link_start_pos = p->pos;
+        /* A part that was already loose has nothing to break out of, so it
+         * snaps freely from the first frame, exactly as it always did. */
+        app->drag_broke_free     = (p->link.parent_uid == 0);
+    }
+
+    if (!app->drag_broke_free &&
+        Vector3Distance(p->pos, app->drag_link_start_pos) > DETACH_BREAKAWAY)
+        app->drag_broke_free = true;
+
+    /* The part follows the pointer for as long as the drag runs, and
+     * anything it passes near can claim it -- except the mount it is being
+     * pulled off, until it is properly clear of that. */
+    scene_unlink(&app->scene, part_index);
+    SnapResult sr = scene_find_snap(&app->scene, p, part_index, SNAP_RADIUS);
+    if (sr.found && (app->drag_broke_free || !snap_is_the_old_joint(app, &sr))) {
+        p->pos = Vector3Add(p->pos, sr.offset);
+        scene_link(&app->scene, part_index, &sr);
+        app->snap = sr;
+        app->snap_valid = true;
+    }
+}
+
 static void update_viewport_interaction(AppState *app)
 {
     Camera3D cam = viewcam_camera(&app->cam, app->view_mode);
@@ -891,19 +959,13 @@ static void update_viewport_interaction(AppState *app)
 
     /* While a single part is being slid around, let it grab a mount point. */
     app->snap_valid = false;
-    if (app->gizmo.dragging && app->gizmo.mode == GIZMO_TRANSLATE &&
-        scene_selection_count(&app->scene) == 1 && app->scene.active >= 0) {
-        int a = app->scene.active;
-        /* Ignore the part's own parent while dragging, otherwise it can
-         * never be pulled off what it is already attached to. */
-        scene_unlink(&app->scene, a);
-        SnapResult sr = scene_find_snap(&app->scene, &app->scene.parts[a], a, SNAP_RADIUS);
-        if (sr.found) {
-            app->scene.parts[a].pos = Vector3Add(app->scene.parts[a].pos, sr.offset);
-            scene_link(&app->scene, a, &sr);
-            app->snap = sr;
-            app->snap_valid = true;
-        }
+    bool dragging_one = app->gizmo.dragging && app->gizmo.mode == GIZMO_TRANSLATE &&
+                        scene_selection_count(&app->scene) == 1 && app->scene.active >= 0;
+    if (dragging_one) {
+        app_drag_joint_update(app, app->scene.active,
+                              app->drag_link_active ? DRAG_MOVE : DRAG_BEGIN);
+    } else if (app->drag_link_active) {
+        app_drag_joint_update(app, app->scene.active, DRAG_END);
     }
 
     if (committed) app_commit(app, app->gizmo.mode == GIZMO_ROTATE ? "Rotate" : "Move");

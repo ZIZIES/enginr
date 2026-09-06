@@ -1621,6 +1621,117 @@ static void test_case_gen_on_hand_built_engine(void)
     check(idx >= 0, "case_gen_apply adds a case to the hand-built engine");
 }
 
+/* ----------------------------------------------------- dragging a joint */
+
+/* The bug this covers: dragging a jointed part used to unlink it and then
+ * immediately re-run the snap search, which found the mount it had just
+ * left sitting zero millimetres away and re-grabbed it every frame. A
+ * piston bolted to a rod could not be moved at all. */
+static void test_dragging_a_jointed_part_can_pull_it_off(void)
+{
+    printf("drag: a jointed part can actually be pulled off its mount\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("single")), "single preset builds for the drag test");
+
+    EngineModel em;
+    engine_build(&s, &em);
+    int piston = em.cyl[0].piston_index;
+    check(piston >= 0, "sanity: the single has a piston fitted");
+    check(s.parts[piston].link.parent_uid != 0, "sanity: that piston starts jointed to its rod");
+
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    app.scene = s;
+    app.drag_link_part = -1;
+
+    Vector3 start = app.scene.parts[piston].pos;
+
+    /* Drag it upwards a millimetre at a time, the way the gizmo feeds
+     * position in frame by frame, well past the breakaway distance. */
+    app_drag_joint_update(&app, piston, DRAG_BEGIN);
+    for (int i = 0; i < 60; i++) {
+        app.scene.parts[piston].pos.y += 0.2f;    /* 2 mm per step */
+        app_drag_joint_update(&app, piston, DRAG_MOVE);
+    }
+    check(app.drag_broke_free, "dragging past the breakaway distance frees the joint");
+    app_drag_joint_update(&app, piston, DRAG_END);
+
+    check(app.scene.parts[piston].link.parent_uid == 0, "the piston is left detached, not re-grabbed");
+    check(Vector3Distance(app.scene.parts[piston].pos, start) > DETACH_BREAKAWAY,
+          "and it actually ended up where it was dragged to");
+
+    scene_resolve_links(&app.scene);
+    check(Vector3Distance(app.scene.parts[piston].pos, start) > DETACH_BREAKAWAY,
+          "resolving joints afterwards does not yank it back either");
+}
+
+static void test_a_small_nudge_leaves_the_joint_alone(void)
+{
+    printf("drag: a nudge shorter than the breakaway springs back\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("single")), "single preset builds for the nudge test");
+
+    EngineModel em;
+    engine_build(&s, &em);
+    int piston = em.cyl[0].piston_index;
+
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    app.scene = s;
+    app.drag_link_part = -1;
+
+    Vector3 start = app.scene.parts[piston].pos;
+    unsigned parent = app.scene.parts[piston].link.parent_uid;
+
+    app_drag_joint_update(&app, piston, DRAG_BEGIN);
+    for (int i = 0; i < 3; i++) {
+        app.scene.parts[piston].pos.y += 0.2f;    /* 6 mm total, well under */
+        app_drag_joint_update(&app, piston, DRAG_MOVE);
+    }
+    check(!app.drag_broke_free, "a short nudge does not break the joint free");
+    app_drag_joint_update(&app, piston, DRAG_END);
+
+    check(app.scene.parts[piston].link.parent_uid == parent, "the piston is still on the same rod");
+    scene_resolve_links(&app.scene);
+    check(Vector3Distance(app.scene.parts[piston].pos, start) < 0.01f,
+          "and it sprang back to exactly where it started");
+}
+
+static void test_dragging_a_loose_part_still_snaps(void)
+{
+    printf("drag: a loose part still snaps onto things as before\n");
+    Scene s;
+    scene_init(&s);
+    int block = scene_add(&s, part_def_index("cylinder_block"), (Vector3){ 0, 12.0f, 0 });
+    check(block >= 0, "block placed for the loose-part drag test");
+
+    /* A crank dropped in loose, then dragged onto the block's main bearing. */
+    ResolvedMount pm;
+    check(part_inst_find_mount(&s.parts[block], 0, 0, &pm), "found the block's main bearing");
+
+    int crank = scene_add(&s, part_def_index("crankshaft"), (Vector3){ 0, 60.0f, 0 });
+    check(crank >= 0, "crank placed loose");
+    check(s.parts[crank].link.parent_uid == 0, "sanity: it starts with no joint");
+
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    app.scene = s;
+    app.drag_link_part = -1;
+
+    /* Slide it until its own main journal is right on the block's socket. */
+    ResolvedMount cm;
+    check(part_inst_find_mount(&app.scene.parts[crank], 0, 0, &cm), "found the crank's main journal");
+    app_drag_joint_update(&app, crank, DRAG_BEGIN);
+    app.scene.parts[crank].pos = Vector3Add(app.scene.parts[crank].pos, Vector3Subtract(pm.pos, cm.pos));
+    app_drag_joint_update(&app, crank, DRAG_MOVE);
+    app_drag_joint_update(&app, crank, DRAG_END);
+
+    check(app.scene.parts[crank].link.parent_uid == app.scene.parts[block].uid,
+          "the loose crank snapped onto the block, exactly as it did before");
+}
+
 /* ---------------------------------------------------------------- export */
 
 /* Only scad_generate() itself: pure file-writing, no subprocess. Actually
@@ -1833,6 +1944,9 @@ int selftest_run(void)
     test_exhaust_180_vs_360_twin_rhythm_differs();
     test_case_gen_on_preset();
     test_case_gen_on_hand_built_engine();
+    test_dragging_a_jointed_part_can_pull_it_off();
+    test_a_small_nudge_leaves_the_joint_alone();
+    test_dragging_a_loose_part_still_snaps();
     test_scad_generate_writes_valid_source();
     test_csv_export_writes_plausible_rows();
     test_project_save_load_roundtrip();

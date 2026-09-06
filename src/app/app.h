@@ -174,6 +174,21 @@ typedef struct AppState {
     Rectangle viewport;
     bool      viewport_hovered;
 
+    /* Pulling a part back off what it is bolted to --------------------
+     * A joint has to let go before a part can be moved, but it must not
+     * let go the instant the part is nudged, and -- the part that matters
+     * -- it must not re-grab the very mount the drag is trying to leave,
+     * or the part looks welded in place no matter how far it is dragged.
+     * So a drag on a jointed part behaves like a magnet: the part comes
+     * free and follows the pointer, its old mount stays off the table
+     * until the part has been pulled clear of it, and letting go short of
+     * that snaps it back where it was. */
+    bool     drag_link_active;      /* a translate drag owns the joint below */
+    int      drag_link_part;        /* which part, so releasing finds it again */
+    PartLink drag_link_saved;       /* the joint the part had when it started */
+    Vector3  drag_link_start_pos;
+    bool     drag_broke_free;
+
     /* Dragging a part out of the library ------------------------------ */
     int          drag_def;      /* catalogue index, -1 when idle */
     PartInstance ghost;
@@ -287,6 +302,22 @@ void app_show_error(AppState *app, const char *title, const char *fmt, ...);
 
 /* Mouse ray through the viewport, in world space. */
 Ray  app_viewport_ray(const AppState *app, Vector2 mouse);
+
+/* How far a jointed part has to be dragged before its old mount lets go.
+ * Comfortably outside SNAP_RADIUS, so once it is free the mount it came
+ * off cannot immediately grab it again. */
+#define DETACH_BREAKAWAY (SNAP_RADIUS * 1.6f)
+
+typedef enum DragPhase {
+    DRAG_BEGIN = 0,   /* the frame the pointer went down on the handles */
+    DRAG_MOVE,
+    DRAG_END          /* the frame it was released                      */
+} DragPhase;
+
+/* Runs the magnet rules above for the part being translated. Split out of
+ * the viewport input handling so it can be driven straight from the self
+ * test, with positions set by hand instead of by a mouse. */
+void app_drag_joint_update(AppState *app, int part_index, DragPhase phase);
 
 /* ------------------------------------------- projects, export, case gen --
  * The *_dialog functions just arm app->file_dialog (ui.c draws it and
