@@ -1044,12 +1044,13 @@ static void panel_sim_output(AppState *app)
                 if (igRadioButton_Bool("Compression ignition", !spark)) app->ignition_mode = IGN_COMPRESSION;
 
                 igSetNextItemWidth(200.0f);
+                bool jetted = app->fitment.spec.fuel.jet_mm > 0.0 && app->fitment.spec.fuel.injector_cc_min <= 0.0;
+                igBeginDisabled(jetted);
                 igSliderFloat("Lambda", &app->lambda, 0.6f, 1.6f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-                if (igIsItemHovered(0)) igSetTooltip0("Mixture: 1.0 is chemically correct, above 1 is lean.");
-                igSetNextItemWidth(200.0f);
-                igSliderFloat("Volumetric eff.", &app->volumetric_efficiency, 0.3f, 1.2f, "%.2f",
-                              ImGuiSliderFlags_AlwaysClamp);
-                if (igIsItemHovered(0)) igSetTooltip0("How well the cylinder actually fills each intake stroke.");
+                igEndDisabled();
+                if (igIsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    igSetTooltip0(jetted ? "The carburettor's main jet and venturi set the mixture."
+                                         : "Mixture: 1.0 is chemically correct, above 1 is lean.");
                 igSetNextItemWidth(200.0f);
                 igSliderFloat(spark ? "Spark advance" : "Injection timing",
                              &app->spark_advance_deg, 0.0f, 50.0f, "%.0f deg BTDC",
@@ -1097,6 +1098,26 @@ static void panel_sim_output(AppState *app)
                             igText("Knock integral   %.2f", cy->knock_integral);
                         igText("Octane required  %.0f RON  (fuel is %.0f RON)",
                                cy->octane_required, fuel_at(app->fuel_index)->octane_ron);
+                    }
+                    igEndGroup();
+
+                    igSameLine(0.0f, 30.0f);
+
+                    igBeginGroup();
+                    igSeparatorText("Breathing");
+                    const Fitment *fit = &app->fitment;
+                    const BreathTrace *br = &app->solution.breath;
+                    int have = fit->firing + fit->motored + fit->open;
+                    igTextColored(fit->firing == have ? ivrgb(THEME_GREEN) : ivrgb(THEME_RED),
+                                  "Firing     %d of %d cylinders", fit->firing, have);
+                    if (br->ivc_deg > 0) {
+                        igText("Vol. eff.  %6.1f %%", app->solution.ve * 100.0);
+                        igText("Manifold   %6.1f kPa", br->manifold_kpa);
+                        igText("Backpress. %6.1f kPa", br->back_kpa - app->atmo_now.pressure_kpa);
+                        igText("Intake valve peak Mach %.2f", br->peak_in_mach);
+                        igText("Lambda     %6.2f", app->solution.lambda);
+                    } else {
+                        igTextDisabled0("no air is getting through");
                     }
                     igEndGroup();
 
@@ -1247,6 +1268,16 @@ static void panel_sim_output(AppState *app)
                 } else if (app->block_temp_c > THERMAL_OVERHEAT_C) {
                     igTextColored(ivrgb(THEME_RED), "Overheating: block is at %.0f C and seizes at %.0f C.",
                                   app->block_temp_c, THERMAL_SEIZE_C);
+                    count++;
+                }
+
+                if (app->combustion_ready && app->solution.weak_spark) {
+                    igTextColored(ivrgb(THEME_RED), "%s", app->solution.dead.note);
+                    count++;
+                }
+                if (app->combustion_ready && app->solution.fuel_limited) {
+                    igTextColored(ivrgb(THEME_YELLOW), "Running lean (lambda %.2f): the pump and injectors "
+                                  "cannot deliver enough fuel at this speed.", app->solution.lambda);
                     count++;
                 }
 

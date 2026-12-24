@@ -46,7 +46,7 @@ bool csv_export_cycle(const AppState *app, const char *path)
             double theta_c = (double)deg - cm->firing_deg;
             while (theta_c < 0.0)    theta_c += 720.0;
             while (theta_c >= 720.0) theta_c -= 720.0;
-            double p_cyl_kpa = cy->p[(int)(theta_c + 0.5) % 721];
+            double p_cyl_kpa = app_cylinder_cycle(app, c)->p[(int)(theta_c + 0.5) % 721];
 
             RodLoadResult rl;
             loads_rod_instant(p_cyl_kpa, app->atmo_now.pressure_kpa, em->bore_mm,

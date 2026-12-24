@@ -42,7 +42,6 @@ typedef struct CliOptions {
     const char *fuel;
     const char *ignition;      /* "spark" or "compression" */
     float       lambda;
-    float       ve;
     float       advance;
     float       ambient_c;
     float       ambient_kpa;
@@ -82,7 +81,6 @@ static void print_help(void)
 "  enginr --fuel <id>              fuel for the combustion model (default gasoline)\n"
 "  enginr --ignition spark|compression\n"
 "  enginr --lambda <n>             mixture, 1.0 = chemically correct\n"
-"  enginr --ve <n>                 volumetric efficiency, 0..1.2\n"
 "  enginr --advance <deg>          spark advance / injection timing\n"
 "  enginr --ambient-c <n>          ambient air temperature, C\n"
 "  enginr --ambient-kpa <n>        sea-level barometric pressure, kPa\n"
@@ -121,7 +119,6 @@ static CliOptions parse_args(int argc, char **argv)
     o.angle = -1.0;
     o.rpm = -1.0f;
     o.lambda = -1.0f;
-    o.ve = -1.0f;
     o.advance = -1e9f;
     o.ambient_c = -1e9f;
     o.ambient_kpa = -1.0f;
@@ -148,7 +145,6 @@ static CliOptions parse_args(int argc, char **argv)
         else if (strcmp(a, "--fuel") == 0 && i + 1 < argc)        o.fuel = argv[++i];
         else if (strcmp(a, "--ignition") == 0 && i + 1 < argc)    o.ignition = argv[++i];
         else if (strcmp(a, "--lambda") == 0 && i + 1 < argc)      o.lambda = (float)atof(argv[++i]);
-        else if (strcmp(a, "--ve") == 0 && i + 1 < argc)          o.ve = (float)atof(argv[++i]);
         else if (strcmp(a, "--advance") == 0 && i + 1 < argc)     o.advance = (float)atof(argv[++i]);
         else if (strcmp(a, "--ambient-c") == 0 && i + 1 < argc)   o.ambient_c = (float)atof(argv[++i]);
         else if (strcmp(a, "--ambient-kpa") == 0 && i + 1 < argc) o.ambient_kpa = (float)atof(argv[++i]);
@@ -215,7 +211,6 @@ static void apply_combustion_options(AppState *app, const CliOptions *o)
         else TraceLog(LOG_WARNING, "unknown ignition mode: %s (want spark or compression)", o->ignition);
     }
     if (o->lambda > 0.0f)      app->lambda = o->lambda;
-    if (o->ve > 0.0f)          app->volumetric_efficiency = o->ve;
     if (o->advance > -1e8f)    app->spark_advance_deg = o->advance;
     if (o->ambient_c > -1e8f)  app->atmo.temperature_c = o->ambient_c;
     if (o->ambient_kpa > 0.0f) app->atmo.sea_level_pressure_kpa = o->ambient_kpa;
@@ -321,9 +316,9 @@ static void report(AppState *app, const CliOptions *o)
     if (scene_intake_exposed_to_rain(&app->scene))
         printf("  note               an unconnected intake opening faces upward, exposed to rain\n");
 
-    printf("\nCombustion  (%s, %s, lambda %.2f, VE %.2f, rpm %.0f)\n",
+    printf("\nCombustion  (%s, %s, lambda %.2f, rpm %.0f)\n",
            f->name, app->ignition_mode == IGN_SPARK ? "spark ignition" : "compression ignition",
-           app->lambda, app->volumetric_efficiency, app->cycle_in.rpm);
+           app->solution.lambda, app->cycle_in.rpm);
     printf("  ignited         %s\n", cy->ignited ? "yes" : "no");
     if (app->ignition_mode == IGN_SPARK)
         printf("  ignitability    %.2f  (0 = will not light, 1 = lights easily)\n", cy->ignitability);
@@ -335,6 +330,21 @@ static void report(AppState *app, const CliOptions *o)
     printf("  knock integral  %.2f%s\n", cy->knock_integral, cy->knock_integral >= 1.0 ? "  (KNOCKING)" : "");
     printf("  octane required %.0f RON  (fuel is %.0f RON)\n", cy->octane_required, f->octane_ron);
     printf("  note            %s\n", cy->note);
+
+    const BreathTrace *br = &app->solution.breath;
+    const Fitment *fit = &app->fitment;
+    printf("\nBreathing\n");
+    printf("  cylinders       %d firing, %d dead, %d open\n", fit->firing, fit->motored, fit->open);
+    if (br->ivc_deg > 0) {
+        printf("  vol. efficiency %.1f%%\n", app->solution.ve * 100.0);
+        printf("  manifold        %.1f kPa\n", br->manifold_kpa);
+        printf("  back pressure   %.1f kPa over outside\n", br->back_kpa - app->atmo_now.pressure_kpa);
+        printf("  intake valve    opens %d, shuts %d deg, peak Mach %.2f\n",
+               br->ivc_deg - (int)fit->spec.air.duration_deg, br->ivc_deg, br->peak_in_mach);
+        printf("  exhaust valve   opens %d deg\n", br->evo_deg);
+        printf("  valve float     %.0f rpm\n", fit->spec.float_rpm);
+        if (fit->firing > 0) printf("  spark needs     %.0f kV of %.0f\n", app->solution.kv_needed, fit->spec.coil_kv);
+    }
 
     printf("\nPerformance\n");
     printf("  IMEP net        %.1f kPa\n", pf->imep_net_kpa);
@@ -349,21 +359,19 @@ static void report(AppState *app, const CliOptions *o)
     printf("\nRod load (cylinder 1, at top dead centre just after firing)\n");
     if (em.cyl[0].rod_index >= 0 && em.cyl[0].piston_index >= 0) {
         const PartInstance *rod  = &app->scene.parts[em.cyl[0].rod_index];
-        const PartInstance *pist = &app->scene.parts[em.cyl[0].piston_index];
         const PartDef *rod_def = part_inst_def(rod);
         double beam_w = part_inst_param_by_key(rod, "beam_w", 22.0f);
         double beam_t = part_inst_param_by_key(rod, "beam_t", 13.0f);
         double cross  = loads_rod_cross_section_mm2(beam_w, beam_t);
         double yield_mpa = material_info(rod_def->material)->yield_mpa;
-        double piston_mass = part_inst_mass(pist);
 
         RodLoadResult rl, worst;
         memset(&worst, 0, sizeof(worst));
         for (int deg = 0; deg < 720; deg += 2) {
             SliderState st;
             kin_solve(&em.cyl[0].kin, (double)(deg % 360), app->cycle_in.rpm, &st);
-            loads_rod_instant(cy->p[deg], app->atmo_now.pressure_kpa, em.bore_mm,
-                              piston_mass, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
+            loads_rod_instant(app_cylinder_cycle(app, 0)->p[deg], app->atmo_now.pressure_kpa, em.bore_mm,
+                              em.cyl[0].recip_mass_kg, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
             if (rl.stress_fraction > worst.stress_fraction) worst = rl;
         }
         printf("  rod material    %s (yield %.0f MPa)\n", material_info(rod_def->material)->name, yield_mpa);
@@ -422,8 +430,7 @@ int main(int argc, char **argv)
             if (app.fuel_index < 0) app.fuel_index = 0;
             app.ignition_mode          = IGN_SPARK;
             app.lambda                 = 1.0f;
-            app.volumetric_efficiency  = 0.85f;
-            app.spark_advance_deg      = 16.0f;
+            app.spark_advance_deg      = 10.0f;
             app.rpm                    = 3000.0f;
             atmosphere_defaults(&app.atmo);
         }

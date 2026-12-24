@@ -43,8 +43,7 @@ void app_init(AppState *app)
     if (app->fuel_index < 0) app->fuel_index = 0;
     app->ignition_mode           = IGN_SPARK;
     app->lambda                  = 1.0f;
-    app->volumetric_efficiency   = 0.85f;
-    app->spark_advance_deg       = 16.0f;
+    app->spark_advance_deg       = 10.0f;
     atmosphere_defaults(&app->atmo);
     app->weather.sun_intensity  = 0.0f;
     app->weather.rain_intensity = 0.0f;
@@ -222,7 +221,6 @@ static void operating_point(const AppState *app, double out[OPERATING_POINT_LEN]
     out[n++] = app->fuel_index;
     out[n++] = (double)app->ignition_mode;
     out[n++] = app->lambda;
-    out[n++] = app->volumetric_efficiency;
     out[n++] = app->spark_advance_deg;
     out[n++] = app->atmo.temperature_c;
     out[n++] = app->atmo.sea_level_pressure_kpa;
@@ -537,22 +535,13 @@ void app_update_combustion(AppState *app)
 
     atmosphere_compute(&app->atmo, &app->atmo_now);
 
-    CycleInputs *ci = &app->cycle_in;
-    memset(ci, 0, sizeof(*ci));
-    ci->bore_mm       = em->bore_mm;
-    ci->stroke_mm     = em->stroke_mm;
-    ci->rod_mm        = em->rod_mm;
-    ci->clearance_cc  = em->clearance_cc;
+    fitment_read(&app->scene, &app->engine, (int)app->ignition_mode, &app->fitment);
 
+    CycleInputs *ci = &app->fitment.spec.cyc;
     ci->fuel      = app->fuel_index;
     ci->ignition  = app->ignition_mode;
     ci->lambda    = (double)app->lambda;
-    ci->ve        = (double)app->volumetric_efficiency;
-
-    /* The cycle model divides by rpm in several places (burn duration,
-     * ignition delay); a stationary engine still has to resolve to some
-     * cycle, so treat anything below cranking speed as cranking speed. */
-    ci->rpm = (app->rpm > 200.0f) ? (double)app->rpm : 200.0;
+    ci->ve        = 0.85;           /* only used when there is no airway to measure */
     ci->spark_advance_deg = (double)app->spark_advance_deg;
 
     ci->p_intake_kpa    = app->atmo_now.pressure_kpa;
@@ -568,10 +557,32 @@ void app_update_combustion(AppState *app)
      * recalculates every frame, so the one-frame lag is invisible. */
     ci->t_wall_k = app->block_temp_c + 273.15;
 
-    cycle_run(ci, &app->cycle);
+    /* The cycle model divides by rpm in several places (burn duration,
+     * ignition delay); a stationary engine still has to resolve to some
+     * cycle, so treat anything below cranking speed as cranking speed. */
+    ci->rpm = (app->rpm > 200.0f) ? (double)app->rpm : 200.0;
+
     app->friction_multiplier = thermal_friction_multiplier(app->block_temp_c);
-    perf_compute(&app->cycle, ci, em->piston_count, app->friction_multiplier, &app->perf);
+    engine_solve(&app->fitment.spec, ci->rpm, app->friction_multiplier, &app->solve_cache, &app->solution);
+
+    app->cycle    = *solution_main_cycle(&app->fitment.spec, &app->solution);
+    app->perf     = app->solution.perf;
+    app->cycle_in = *ci;
+    app->cycle_in.ve     = app->solution.ve;
+    app->cycle_in.lambda = app->solution.lambda;
+
+    if (app->fitment.firing == 0) {
+        Need need = fitment_first_missing(&app->fitment, &app->engine);
+        fitment_describe(&app->fitment, &app->engine, need, app->cycle.note, sizeof(app->cycle.note));
+    }
     app->combustion_ready = true;
+}
+
+const CycleResult *app_cylinder_cycle(const AppState *app, int c)
+{
+    const EngineSolution *sol = &app->solution;
+    if (c < 0 || c >= ENGINE_MAX_CYL || !app->fitment.sealed[c]) return &sol->open;
+    return (app->fitment.missing[c] == 0 && !sol->weak_spark) ? &sol->fire : &sol->dead;
 }
 
 void app_update_thermal(AppState *app, float dt_s)
@@ -582,9 +593,8 @@ void app_update_thermal(AppState *app, float dt_s)
      * friction heat that never became useful work -- both real numbers
      * from this frame's combustion solve, not a separate guess. */
     double heat_in_watts = 0.0;
-    if (app->sim_state == SIM_RUNNING && app->combustion_ready && app->cycle.ignited) {
-        double cycles_per_sec = (double)app->rpm / 120.0;   /* one power stroke per two revs */
-        double wall_watts = app->cycle.wall_heat_j * cycles_per_sec * (double)app->engine.piston_count;
+    if (app->sim_state == SIM_RUNNING && app->combustion_ready) {
+        double wall_watts = app->perf.wall_heat_kw * 1000.0;
         double friction_watts = (app->perf.indicated_power_kw - app->perf.brake_power_kw) * 1000.0;
         if (friction_watts < 0.0) friction_watts = 0.0;
         heat_in_watts = wall_watts + friction_watts;
@@ -795,9 +805,9 @@ typedef struct RodSpec {
     double cross_mm2, yield_mpa, moving_kg;
 } RodSpec;
 
-static double rod_stress_at(const AppState *app, const CylinderModel *cy, const RodSpec *rod,
-                            double crank_angle)
+static double rod_stress_at(const AppState *app, int c, const RodSpec *rod, double crank_angle)
 {
+    const CylinderModel *cy = &app->engine.cyl[c];
     double theta = fmod(crank_angle - cy->firing_deg, 720.0);
     if (theta < 0.0) theta += 720.0;
 
@@ -805,7 +815,7 @@ static double rod_stress_at(const AppState *app, const CylinderModel *cy, const 
     kin_solve(&cy->kin, crank_angle, (double)app->rpm, &st);
 
     RodLoadResult rl;
-    loads_rod_instant(app->cycle.p[clampi((int)(theta + 0.5), 0, 720)], app->atmo_now.pressure_kpa,
+    loads_rod_instant(app_cylinder_cycle(app, c)->p[clampi((int)(theta + 0.5), 0, 720)], app->atmo_now.pressure_kpa,
                       app->engine.bore_mm, rod->moving_kg, st.accel_ms2, st.tilt_deg,
                       rod->cross_mm2, rod->yield_mpa, &rl);
     return rl.stress_fraction;
@@ -842,7 +852,7 @@ void app_update_loads(AppState *app)
             .moving_kg = cy->recip_mass_kg,
         };
 
-        double now = rod_stress_at(app, cy, &spec, app->crank_angle);
+        double now = rod_stress_at(app, c, &spec, app->crank_angle);
         app->rod_stress_fraction[c] = now;
         app->part_stress[ri] = (float)now;
         app->part_stress[pi] = (float)now;
@@ -850,7 +860,7 @@ void app_update_loads(AppState *app)
 
         if (app->failed || app->sim_state != SIM_RUNNING) continue;
         for (double a = 0.0; a <= swept && a < break_after; a += step) {
-            if (rod_stress_at(app, cy, &spec, app->crank_angle - swept + a) > 1.0) {
+            if (rod_stress_at(app, c, &spec, app->crank_angle - swept + a) > 1.0) {
                 break_after = a;
                 break_cyl   = c;
             }
@@ -874,8 +884,7 @@ void app_run_dyno_sweep(AppState *app, float rpm_min, float rpm_max)
 {
     app->dyno_rpm_min = rpm_min;
     app->dyno_rpm_max = rpm_max;
-    dyno_sweep(&app->cycle_in, app->engine.piston_count > 0 ? app->engine.piston_count : 1,
-              app->friction_multiplier, (double)rpm_min, (double)rpm_max, &app->dyno);
+    dyno_sweep(&app->fitment.spec, app->friction_multiplier, (double)rpm_min, (double)rpm_max, &app->dyno);
     app->dyno_ready = true;
     app_status(app, "Dyno sweep complete: %.0f Nm peak, %.1f kW peak",
               app->dyno.points[app->dyno.peak_torque_idx].torque_nm,
@@ -930,7 +939,7 @@ void app_update_flashes(AppState *app)
 
     for (int c = 0; c < em->throw_count && app->flash_count < ENGINE_MAX_CYL; c++) {
         int pi = em->cyl[c].piston_index;
-        if (pi < 0 || pi >= app->scene.count) continue;
+        if (pi < 0 || pi >= app->scene.count || !em->cyl[c].fires) continue;
 
         double theta_c = app->crank_angle - em->cyl[c].firing_deg;
         while (theta_c < 0.0)    theta_c += 720.0;
@@ -1270,7 +1279,7 @@ void app_frame(AppState *app)
     app_update_overlay_colors(app);
     app_update_flashes(app);
     exhaust_update(&app->exhaust, &app->engine, app->crank_angle, (double)app->rpm,
-                   app->sim_state == SIM_RUNNING && app->combustion_ready);
+                   app->sim_state == SIM_RUNNING && app->combustion_ready && app->cycle.ignited);
 
     /* A rod that has already let go keeps tumbling in free flight instead
      * of being posed by the crank -- engine_apply_pose() above still tries

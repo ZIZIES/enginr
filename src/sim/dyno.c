@@ -2,7 +2,7 @@
 
 #include <string.h>
 
-void dyno_sweep(const CycleInputs *base, int cylinders, double friction_mult,
+void dyno_sweep(const EngineSpec *spec, double friction_mult,
                 double rpm_min, double rpm_max, DynoResult *out)
 {
     memset(out, 0, sizeof(*out));
@@ -15,21 +15,16 @@ void dyno_sweep(const CycleInputs *base, int cylinders, double friction_mult,
     for (int i = 0; i < steps; i++) {
         double rpm = rpm_min + (rpm_max - rpm_min) * (double)i / (double)(steps - 1);
 
-        CycleInputs ci = *base;
-        ci.rpm = rpm;
-
-        CycleResult cy;
-        cycle_run(&ci, &cy);
-
-        PerfResult pf;
-        perf_compute(&cy, &ci, cylinders, friction_mult, &pf);
+        static EngineSolution sol;          /* too big to want on the stack */
+        engine_solve(spec, rpm, friction_mult, NULL, &sol);
 
         DynoPoint *pt = &out->points[out->count];
         pt->rpm         = rpm;
-        pt->torque_nm   = pf.brake_torque_nm;
-        pt->power_kw    = pf.brake_power_kw;
-        pt->bsfc_g_kwh  = pf.bsfc_g_kwh;
-        pt->knocking    = (ci.ignition == IGN_SPARK) && (cy.knock_integral >= 1.0);
+        pt->torque_nm   = sol.perf.brake_torque_nm;
+        pt->power_kw    = sol.perf.brake_power_kw;
+        pt->bsfc_g_kwh  = sol.perf.bsfc_g_kwh;
+        pt->ve          = sol.ve;
+        pt->knocking    = (spec->cyc.ignition == IGN_SPARK) && (sol.fire.knock_integral >= 1.0);
 
         if (pt->torque_nm > best_torque) { best_torque = pt->torque_nm; out->peak_torque_idx = out->count; }
         if (pt->power_kw  > best_power)  { best_power  = pt->power_kw;  out->peak_power_idx  = out->count; }

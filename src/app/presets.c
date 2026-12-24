@@ -37,12 +37,13 @@ int preset_index(const char *id)
 
 /* ---------------------------------------------------------------- helpers */
 
-static int mount_row(const PartInstance *p, MountType t, bool socket)
+/* The `nth` mount of this type and gender, counting from 0. */
+static int mount_row(const PartInstance *p, MountType t, bool socket, int nth)
 {
     const PartDef *d = part_inst_def(p);
     if (!d) return -1;
     for (int i = 0; i < d->mount_count; i++)
-        if (d->mounts[i].type == t && d->mounts[i].socket == socket) return i;
+        if (d->mounts[i].type == t && d->mounts[i].socket == socket && nth-- == 0) return i;
     return -1;
 }
 
@@ -54,9 +55,9 @@ static void set_param(PartInstance *p, const char *key, float v)
 
 /* Adds `child_id`, lines its mount up with a named mount of `parent_index`
  * and records the joint. Returns the new scene index, or -1. */
-static int attach(Scene *s, const char *child_id, int parent_index,
-                  MountType type, bool parent_is_socket, int parent_copy,
-                  void (*tune)(PartInstance *))
+static int attach_nth(Scene *s, const char *child_id, int parent_index,
+                      MountType type, bool parent_is_socket, int nth, int parent_copy,
+                      void (*tune)(PartInstance *))
 {
     int di = part_def_index(child_id);
     if (di < 0 || parent_index < 0 || parent_index >= s->count) return -1;
@@ -66,8 +67,8 @@ static int attach(Scene *s, const char *child_id, int parent_index,
     if (tune) tune(&child);
 
     const PartInstance *parent = &s->parts[parent_index];
-    int prow = mount_row(parent, type, parent_is_socket);
-    int crow = mount_row(&child, type, !parent_is_socket);
+    int prow = mount_row(parent, type, parent_is_socket, nth);
+    int crow = mount_row(&child, type, !parent_is_socket, 0);
     if (prow < 0 || crow < 0) return -1;
 
     ResolvedMount pm, cm;
@@ -85,6 +86,13 @@ static int attach(Scene *s, const char *child_id, int parent_index,
     s->parts[idx].link.my_mount_def      = crow;
     s->parts[idx].link.my_mount_copy     = 0;
     return idx;
+}
+
+static int attach(Scene *s, const char *child_id, int parent_index,
+                  MountType type, bool parent_is_socket, int parent_copy,
+                  void (*tune)(PartInstance *))
+{
+    return attach_nth(s, child_id, parent_index, type, parent_is_socket, 0, parent_copy, tune);
 }
 
 /* --------------------------------------------------------------- builders */
@@ -156,21 +164,31 @@ static void tune_cam(PartInstance *p)
     set_param(p, "lobes", (float)(g_spec.cylinders * 2));
     set_param(p, "spacing", g_spec.spacing * 0.5f);
 }
+static void tune_intake_valve(PartInstance *p)  { set_param(p, "head", g_spec.bore * 0.47f); }
+static void tune_exhaust_valve(PartInstance *p) { set_param(p, "head", g_spec.bore * 0.39f); }
+static void tune_throttle(PartInstance *p)
+{
+    /* One blade feeds every cylinder, but they take turns. */
+    set_param(p, "bore", g_spec.bore * (g_spec.cylinders > 2 ? 0.66f : 0.56f));
+}
 static void tune_injector(PartInstance *p)
 {
     /* Enough static flow for this cylinder's own share of the fuel burn
      * with real headroom, scaled from the engine's own swept volume rather
      * than a flat constant. */
     float cc = (float)(ENGINR_PI * (g_spec.bore * 0.05) * (g_spec.bore * 0.05) * (g_spec.stroke * 0.1));
-    set_param(p, "flow", cc * 3.0f);
+    set_param(p, "flow", cc * 0.60f);
 }
 static void tune_intake(PartInstance *p)
 {
     set_param(p, "runners", (float)g_spec.cylinders);
+    set_param(p, "run_dia", g_spec.bore * 0.46f);
+    set_param(p, "run_len", 250.0f);
     set_param(p, "spacing", g_spec.spacing);
 }
 static void tune_header(PartInstance *p)
 {
+    set_param(p, "prim_dia", g_spec.bore * 0.43f);
     set_param(p, "cyl", (float)g_spec.cylinders);
     set_param(p, "spacing", g_spec.spacing);
 }
@@ -212,11 +230,17 @@ static bool build_from_spec(Scene *s, const Spec *spec, const char *name)
 
     if (head >= 0) {
         for (int c = 0; c < g_spec.cylinders; c++) {
-            attach(s, "spark_plug", head, MOUNT_SPARK_HOLE, true, c, NULL);
-            attach(s, "intake_valve", head, MOUNT_VALVE_SEAT, true, c, NULL);
+            int plug = attach(s, "spark_plug", head, MOUNT_SPARK_HOLE, true, c, NULL);
+            attach(s, "ignition_coil", plug, MOUNT_ELECTRICAL, false, 0, NULL);
+            int in = attach_nth(s, "intake_valve", head, MOUNT_VALVE_SEAT, true, 0, c, tune_intake_valve);
+            int ex = attach_nth(s, "exhaust_valve", head, MOUNT_VALVE_SEAT, true, 1, c, tune_exhaust_valve);
+            attach(s, "valve_spring", in, MOUNT_VALVE_STEM, false, 0, NULL);
+            attach(s, "valve_spring", ex, MOUNT_VALVE_STEM, false, 0, NULL);
         }
         attach(s, "camshaft", head, MOUNT_CAM_JOURNAL, true, 0, tune_cam);
-        attach(s, "intake_manifold", head, MOUNT_INTAKE_PORT, true, 0, tune_intake);
+        int intake = attach(s, "intake_manifold", head, MOUNT_INTAKE_PORT, true, 0, tune_intake);
+        int body   = attach(s, "throttle_body", intake, MOUNT_INTAKE_PORT, true, 0, tune_throttle);
+        attach(s, "air_filter", body, MOUNT_INTAKE_PORT, true, 0, NULL);
         attach(s, "exhaust_header", head, MOUNT_EXHAUST_PORT, true, 0, tune_header);
     }
 

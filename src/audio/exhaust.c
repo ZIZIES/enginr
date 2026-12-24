@@ -66,7 +66,7 @@ void exhaust_render(ExhaustSynth *ex, const EngineModel *em, double crank_angle_
     int    who[ENGINE_MAX_CYL];
     int    n = 0;
     for (int c = 0; running && c < em->throw_count && c < ENGINE_MAX_CYL; c++) {
-        if (em->cyl[c].piston_index < 0) continue;
+        if (!em->cyl[c].fires) continue;
         double d = fmod(em->cyl[c].firing_deg + EXHAUST_OFFSET_DEG - ex->crank_deg, 720.0);
         if (d <= 0.0) d += 720.0;
         to_go[n] = d;

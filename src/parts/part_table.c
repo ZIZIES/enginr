@@ -474,7 +474,8 @@ static PartDef PART_TABLE[] = {
         P_F("Chamber volume",  "chamber",   8, 120,  42, "cc", "Combustion chamber volume at top dead centre. "
                                                                "Smaller chamber, higher compression."),
         P_F("Height",          "height",   50, 240, 110, "mm", "Deck face to cam cover."),
-        P_I("Valves/cylinder", "valves",    2,   5,   2,       "Two is the classic; four breathes better."),
+        P_I("Valves/cylinder", "valves",    2,   5,   2,       "Two is the classic; four breathes better, with smaller ones. "
+                                                               "One valve part stands for all of its kind in a cylinder."),
         P_E("Cam location",    "cam_loc",  CAM_LABELS, 0,      "Overhead cam, or a cam in the block with pushrods."),
         P_END
     },
@@ -490,13 +491,17 @@ static PartDef PART_TABLE[] = {
         { .name = "Spark plug %d", .type = MOUNT_SPARK_HOLE, .socket = true,
           .pos = { EC(0), EP(4, 0.34), EC(0) }, .dir = { 0, 1, 0 },
           .repeat = { 1, { EP(2, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
-        { .name = "Valve seat %d", .type = MOUNT_VALVE_SEAT, .socket = true,
+        { .name = "Intake seat %d", .type = MOUNT_VALVE_SEAT, .socket = true,
           .pos = { EC(0), EC(4), EP(0, -0.22) }, .dir = { 0, -1, 0 },
           .repeat = { 1, { EP(2, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
         { .name = "Cam journal", .type = MOUNT_CAM_JOURNAL, .socket = true,
           .pos = { EKPP(-30, 2, 1, -0.5), EP(4, 0.82), EC(0) }, .dir = { -1, 0, 0 }, .repeat = R_ONCE },
         { .name = "Coolant in", .type = MOUNT_FLUID_PORT, .socket = true,
           .pos = { EKPP(30, 2, 1, 0.5), EP(4, 0.55), EC(0) }, .dir = { 1, 0, 0 }, .repeat = R_ONCE },
+        /* Saved projects store joints by row, so new rows go on the end. */
+        { .name = "Exhaust seat %d", .type = MOUNT_VALVE_SEAT, .socket = true,
+          .pos = { EC(0), EC(4), EP(0, 0.22) }, .dir = { 0, -1, 0 },
+          .repeat = { 1, { EP(2, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
         M_END
     },
     .prims = {
@@ -735,10 +740,14 @@ static PartDef PART_TABLE[] = {
     .mounts = {
         { .name = "Stem", .type = MOUNT_VALVE_STEM, .socket = true,
           .pos = { EC(0), EC(0), EC(0) }, .dir = { 0, 1, 0 }, .repeat = R_ONCE },
+        /* The valve's tip shows through the top, for a rocker to push on. */
+        { .name = "Stem tip", .type = MOUNT_VALVE_STEM, .socket = false,
+          .pos = { EC(0), EC(0), EC(0) }, .dir = { 0, 1, 0 }, .repeat = R_ONCE },
         M_END
     },
     .prims = {
-        { .kind = PRIM_HELIX, .pos = { EC(0), EP(0, 0.5), EC(0) },
+        /* Hangs down round the stem from its tip. */
+        { .kind = PRIM_HELIX, .pos = { EC(0), EP(0, -0.5), EC(0) },
           .size = { E2(0, 1, 0.5, 3, -0.5), EP(0, 1), EP(3, 0.5) }, .aux = EP(4, 1),
           .rot = { 0, 0, 0 }, .color = 0xB0B6BD, .repeat = R_ONCE },
         { .kind = PRIM_END }

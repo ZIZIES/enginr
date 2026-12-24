@@ -1,7 +1,7 @@
 #include "sim/validity.h"
 
 #include "sim/kinematics.h"
-#include "sim/cycle.h"   /* IgnitionMode's actual values, IGN_SPARK/IGN_COMPRESSION */
+#include "sim/fitment.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -17,27 +17,6 @@ static void add(ValidityReport *r, ValiditySeverity sev, const char *fmt, ...)
     vsnprintf(is->message, sizeof(is->message), fmt, ap);
     va_end(ap);
     if (sev > r->worst) r->worst = sev;
-}
-
-/* Is a part of this catalogue id present anywhere in the scene? */
-static bool has_part(const Scene *s, const char *id)
-{
-    int def = part_def_index(id);
-    if (def < 0) return false;
-    for (int i = 0; i < s->count; i++)
-        if (s->parts[i].def == def) return true;
-    return false;
-}
-
-/* Is a spark plug present and actually attached to something (a bare plug
- * sitting loose in the workspace does not count as ignition)? */
-static bool has_connected_spark_plug(const Scene *s)
-{
-    int def = part_def_index("spark_plug");
-    if (def < 0) return false;
-    for (int i = 0; i < s->count; i++)
-        if (s->parts[i].def == def && s->parts[i].link.parent_uid != 0) return true;
-    return false;
 }
 
 void validity_check(const Scene *s, const EngineModel *m, double rpm, int ignition_mode,
@@ -81,19 +60,28 @@ void validity_check(const Scene *s, const EngineModel *m, double rpm, int igniti
             "Raise the deck height, or shorten the stroke, the rod or the piston's compression height.",
             -m->deck_clearance_mm);
 
-    /* Fuel supply: something has to meter fuel into the charge. */
-    bool has_fuel_metering = has_part(s, "injector") || has_part(s, "carburettor");
-    if (!has_fuel_metering)
-        add(out, VALID_ERROR,
-            "No injector or carburettor anywhere in the build: nothing is metering fuel into the engine.");
-    else if (!has_part(s, "fuel_tank"))
-        add(out, VALID_WARN, "No fuel tank in the build: the injector or carburettor has nothing to draw from.");
-
-    /* Ignition: a spark engine needs a spark; a diesel does not. */
-    if (ignition_mode == IGN_SPARK) {
-        if (!has_connected_spark_plug(s))
-            add(out, VALID_ERROR,
-                "Spark ignition is selected but no spark plug is attached to the head: nothing can light the charge.");
+    /* Everything a cylinder needs before it can fire. This is the same list
+     * the simulation goes by, so an engine passes here exactly when it runs. */
+    EngineModel work = *m;
+    Fitment fit;
+    fitment_read(s, &work, ignition_mode, &fit);
+    for (int n = 0; n < NEED_COUNT; n++) {
+        bool any = false;
+        for (int c = 0; c < m->throw_count; c++) if (fit.missing[c] & (1u << n)) any = true;
+        if (!any) continue;
+        char msg[200];
+        fitment_describe(&fit, m, (Need)n, msg, sizeof(msg));
+        add(out, VALID_ERROR, "%s", msg);
+    }
+    if (fit.sample_cyl >= 0) {
+        if (!fit.has_gasket)
+            add(out, VALID_WARN, "No head gasket between the block and the head: some of every charge leaks away.");
+        if (fit.lift_limited)
+            add(out, VALID_WARN, "The valve springs go solid before the cam reaches full lift. "
+                "Use longer springs, fewer coils or thinner wire.");
+        if (fit.spec.float_rpm > 0.0 && rpm > fit.spec.float_rpm)
+            add(out, VALID_WARN, "Valve float: past %.0f rpm the springs are too weak to follow the cam. "
+                "Fit stiffer springs or lighter valves.", fit.spec.float_rpm);
     }
 
     /* Piston acceleration at the current operating speed. Production

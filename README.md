@@ -13,6 +13,10 @@ actually built.
 
 - **Building:** 55 parts with editable dimensions. Parts snap together at mount points, with
   move and rotate handles, multi-select and undo.
+- **Every part counts:** a cylinder only fires if it has a bore, a head, valves with springs, a
+  cam, fuel and a spark. Take something off and the app says which cylinder died and why.
+- **Breathing:** airflow is worked out from the valves, cam, ports, runners, plenum, throttle,
+  filter and exhaust, so those parts shape the torque curve.
 - **Combustion:** cylinder pressure and temperature for every crank degree, including heat lost
   to the walls and knock. Spark or compression ignition.
 - **Fuels:** gasoline, diesel, Jet-A, ethanol, E85, methanol, propane.
@@ -108,16 +112,21 @@ Enginr integrates the first law of thermodynamics one crank degree at a time ove
 part of the cycle, using a Wiebe function for burn rate, Woschni's correlation for wall heat
 loss, and the Douaud and Eyzat integral for knock.
 
-There is no gas flow simulation. Volumetric efficiency is an input you set, so intake and
-exhaust geometry do not change the power figures. All cylinders sit in one line: there are no
-V engines yet. Treat the numbers as realistic estimates, not
-as something to machine parts from.
+The open part of the cycle follows the gas in small time steps from the filter to the muffler.
+Valves and throttles are holes with compressible flow through them, and the gas in the pipes has
+inertia, so runner length and cam duration move the torque peak. Pressure waves along the pipes
+are not traced. Springs that are too weak let the valves float at high rpm, and a pump or
+injectors that are too small run the engine lean.
+
+Some parts are still only for show: belts, chains and gears, pushrods, hoses, the water pump and
+the oil system. All cylinders sit in one line: there are no V engines yet. Treat the numbers as
+realistic estimates, not as something to machine parts from.
 
 ## Source layout
 
 | Path | Contents |
 | --- | --- |
-| `src/sim/` | Physics: kinematics, combustion, thermal, balance, loads, dyno |
+| `src/sim/` | Physics: fitment, breathing, combustion, kinematics, thermal, balance, loads, dyno |
 | `src/parts/` | Part catalogue and dimensions |
 | `src/scene/` | Placement, snapping, gizmo, camera |
 | `src/render/` | 3D drawing and overlays |

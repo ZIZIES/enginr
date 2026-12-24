@@ -16,6 +16,8 @@
 #include "sim/engine.h"
 #include "sim/cycle.h"
 #include "sim/perf.h"
+#include "sim/solve.h"
+#include "sim/fitment.h"
 #include "sim/atmosphere.h"
 #include "sim/thermal.h"
 #include "sim/balance.h"
@@ -84,17 +86,16 @@ typedef struct AppState {
     EngineModel engine;
 
     /* Combustion + operating point --------------------------------------
-     * The thermodynamic cycle is solved for one representative cylinder
-     * (the first with both a rod and a piston) and its indicated work is
-     * multiplied out by the firing cylinder count -- exactly what a real
-     * single-zone engine model does, since every cylinder runs the same
-     * cycle. `combustion_ready` is false while there is nothing to solve
+     * `fitment` says which cylinders have everything they need. One firing
+     * cylinder is solved and stands for all of them, likewise one dead one
+     * if there are any; app_cylinder_cycle() picks the right trace for a
+     * given cylinder and `cycle` is the one worth showing.
+     * `combustion_ready` is false while there is nothing to solve
      * (no crank, or no complete cylinder), so the UI can say why instead
      * of showing stale numbers. */
     int    fuel_index;
     IgnitionMode ignition_mode;
     float  lambda;                  /* 1 = chemically correct mixture      */
-    float  volumetric_efficiency;   /* 0..1.2, how well the cylinder fills */
     float  spark_advance_deg;       /* before firing TDC (or injection, for CI) */
     AtmosphereState  atmo;          /* full weather model arrives in M5; the
                                       * combustion cycle already needs real
@@ -102,6 +103,10 @@ typedef struct AppState {
                                       * this from day one instead of a fudge
                                       * factor. */
     AtmosphereResult atmo_now;
+
+    Fitment        fitment;
+    EngineSolution solution;
+    SolveCache     solve_cache;
 
     CycleInputs  cycle_in;
     CycleResult  cycle;
@@ -293,6 +298,10 @@ void app_commit(AppState *app, const char *label);
  * operating point. Cheap enough to call once a frame. */
 void app_update_combustion(AppState *app);
 
+/* The pressure trace cylinder `c` is following, indexed by degrees after its
+ * own firing top dead centre. */
+const CycleResult *app_cylinder_cycle(const AppState *app, int c);
+
 /* Positions and sizes this frame's combustion flashes from the cycle
  * result and where the pistons actually are right now. Call after
  * app_update_combustion() and engine_apply_pose(). */
@@ -321,7 +330,7 @@ void app_update_loads(AppState *app);
  * already computed elsewhere. */
 void app_update_overlay_colors(AppState *app);
 
-/* Runs a dyno sweep at the current fuel/ignition/lambda/VE/atmosphere
+/* Runs a dyno sweep at the current fuel/ignition/lambda/atmosphere
  * settings across [rpm_min, rpm_max] and stores it in app->dyno. A
  * deliberate action (menu item / button), not part of the per-frame loop. */
 void app_run_dyno_sweep(AppState *app, float rpm_min, float rpm_max);

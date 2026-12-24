@@ -19,6 +19,7 @@ typedef struct CylinderModel {
     int    rod_index;         /* scene index, -1 when missing     */
     int    piston_index;
     double firing_deg;        /* crank angle of its power stroke, 0 .. 720 */
+    bool   fires;             /* has a piston; fitment_read() narrows it to cylinders that can run */
     SliderCrank kin;
 
     /* Where this cylinder actually sits along the crank, world units (cm)

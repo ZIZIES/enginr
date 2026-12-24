@@ -23,6 +23,7 @@ typedef struct PerfResult {
     double air_flow_kg_h, fuel_flow_kg_h;
     double bsfc_g_kwh;            /* fuel burnt per unit of work out */
     double thermal_efficiency;    /* work out over heat in           */
+    double wall_heat_kw;          /* into the cylinder walls         */
 } PerfResult;
 
 /* `cylinders` is how many complete cylinders are firing. `friction_mult`
@@ -30,6 +31,16 @@ typedef struct PerfResult {
  * is still cold and thick (see thermal_friction_multiplier()). */
 void perf_compute(const CycleResult *c, const CycleInputs *in,
                   int cylinders, double friction_mult, PerfResult *out);
+
+/* The same for an engine whose cylinders are not all doing the same thing:
+ * some firing, some only being pumped up and down. */
+typedef struct PerfGroup {
+    const CycleResult *cycle;
+    int                count;
+} PerfGroup;
+
+void perf_compute_groups(const PerfGroup *groups, int group_count, const CycleInputs *in,
+                         double friction_mult, PerfResult *out);
 
 /* Chen and Flynn style friction estimate, in kPa. */
 double perf_fmep_kpa(double peak_pressure_kpa, double mean_piston_speed);

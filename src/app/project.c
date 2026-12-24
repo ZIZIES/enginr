@@ -68,7 +68,6 @@ bool project_save(const AppState *app, const char *path)
     cJSON_AddStringToObject(root, "fuel", fuel ? fuel->id : "gasoline");
     cJSON_AddStringToObject(root, "ignition", app->ignition_mode == IGN_SPARK ? "spark" : "compression");
     cJSON_AddNumberToObject(root, "lambda", app->lambda);
-    cJSON_AddNumberToObject(root, "volumetric_efficiency", app->volumetric_efficiency);
     cJSON_AddNumberToObject(root, "spark_advance_deg", app->spark_advance_deg);
     cJSON_AddNumberToObject(root, "rpm", app->rpm);
 
@@ -251,8 +250,7 @@ bool project_load(AppState *app, const char *path)
     app->ignition_mode = (strcmp(jstr(root, "ignition", "spark"), "compression") == 0)
                         ? IGN_COMPRESSION : IGN_SPARK;
     app->lambda                = (float)jnum(root, "lambda", 1.0);
-    app->volumetric_efficiency = (float)jnum(root, "volumetric_efficiency", 0.85);
-    app->spark_advance_deg     = (float)jnum(root, "spark_advance_deg", 16.0);
+    app->spark_advance_deg     = (float)jnum(root, "spark_advance_deg", 10.0);
     app->rpm                   = (float)jnum(root, "rpm", 3000.0);
 
     const cJSON *atmo = cJSON_GetObjectItemCaseSensitive(root, "atmosphere");

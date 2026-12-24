@@ -1,4 +1,5 @@
 #include "sim/cycle.h"
+#include "sim/breathing.h"
 
 #include <math.h>
 #include <string.h>
@@ -7,11 +8,12 @@
 #define R_AIR      287.0        /* J/(kg K)  */
 #define CP_AIR     1005.0       /* J/(kg K)  */
 
-/* Valve timing, in degrees after firing top dead centre. Fixed for now; the
- * cylinder is sealed from inlet valve closing round to exhaust valve
- * opening, and that closed window is the part worth integrating. */
-#define EVO_DEG    140.0        /* exhaust opens, 40 deg before BDC   */
-#define IVC_DEG    570.0        /* inlet closes, 30 deg after BDC     */
+/* Valve timing to assume when there is no breathing model to ask, in degrees
+ * after firing top dead centre. The cylinder is sealed from inlet valve
+ * closing round to exhaust valve opening, and that closed window is the part
+ * worth integrating. */
+#define DEFAULT_EVO_DEG    140.0     /* exhaust opens, 40 deg before BDC   */
+#define DEFAULT_IVC_DEG    570.0     /* inlet closes, 30 deg after BDC     */
 
 static double piston_x_mm(double theta_deg, double r, double l)
 {
@@ -58,6 +60,9 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     memset(out, 0, sizeof(*out));
 
     const FuelInfo *f = fuel_at(in->fuel);
+    const BreathTrace *br = in->breath;
+    const double evo = br ? (double)br->evo_deg : DEFAULT_EVO_DEG;
+    const double ivc = br ? (double)br->ivc_deg : DEFAULT_IVC_DEG;
 
     const double r_mm = in->stroke_mm * 0.5;
     double l_mm = in->rod_mm;
@@ -96,6 +101,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
      * so there is much less of it by mass than by volume. */
     const double t_res = 1000.0;                              /* K */
     double m_res   = p_exh * (vc_cc * 1e-6) / (R_AIR * t_res);
+    if (br) { m_air = br->m_fresh_kg; m_res = br->m_burnt_kg; }
     double m_total = m_air + m_res;                           /* kg */
     double f_res   = m_res / m_total;
     out->residual_fraction = f_res;
@@ -104,7 +110,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     double afr = f->stoich_afr * (in->lambda > 0.05 ? in->lambda : 0.05);
     /* Thin air, from humidity or altitude, needs proportionally less fuel. */
     double o2_scale = clampd(in->oxygen_fraction / 0.209, 0.5, 1.2);
-    double m_fuel = m_air * o2_scale / afr;
+    double m_fuel = in->motored ? 0.0 : m_air * o2_scale / afr;
 
     out->trapped_mass_g = m_total * 1000.0;
     out->fuel_mass_mg   = m_fuel * 1e6;
@@ -112,7 +118,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     /* The fresh charge picks up heat from the ports and valves on its way
      * in, then mixes with the residual. */
     double t_fresh = in->t_intake_k + 0.25 * (in->t_wall_k - in->t_intake_k);
-    double t_ivc = t_fresh * (1.0 - f_res) + t_res * f_res;
+    double t_ivc = br ? br->t_ivc_k : t_fresh * (1.0 - f_res) + t_res * f_res;
 
     /* Evaporating the fuel cools the charge. This is most of why methanol
      * makes power: it takes three times the heat of petrol to vaporise. A
@@ -126,7 +132,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
 
     /* Pressure is whatever that much gas at that temperature exerts, so it
      * agrees with the temperature the integration below starts from. */
-    double p_ivc = m_total * R_AIR * t_ivc / (out->v[(int)IVC_DEG] * 1e-6);
+    double p_ivc = m_total * R_AIR * t_ivc / (out->v[(int)ivc] * 1e-6);
 
     /* ---- can this fuel be lit this way? ------------------------------- */
     double q_total = m_fuel * f->lhv_mj_kg * 1e6;    /* J if it all burns */
@@ -139,7 +145,9 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     double t_comp = t_ivc * pow(out->compression_ratio, n_poly - 1.0);
     double p_comp_bar = (p_ivc * pow(out->compression_ratio, n_poly)) / 1e5;
 
-    if (in->ignition == IGN_SPARK) {
+    if (in->motored) {
+        snprintf(out->note, sizeof(out->note), "Turning over without firing.");
+    } else if (in->ignition == IGN_SPARK) {
         double ign = fuel_spark_ignitability(f, in->t_intake_k);
         out->ignitability = ign;
         soc = 720.0 - clampd(in->spark_advance_deg, 0.0, 60.0);
@@ -237,7 +245,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     /* ---- integrate the closed part of the cycle ------------------------ */
     const double dtheta = 0.25;                       /* degrees per substep */
     const double dt_s = dtheta / (6.0 * (in->rpm > 1.0 ? in->rpm : 1.0));
-    const int    span = (int)((720.0 - IVC_DEG + EVO_DEG) / dtheta);
+    const int    span = (int)((720.0 - ivc + evo) / dtheta);
 
     double p = p_ivc;                                  /* Pa */
     double t = t_ivc;
@@ -259,7 +267,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     out->octane_required = fuel_octane_required(out->compression_ratio, in->t_intake_k);
 
     for (int k = 0; k <= span; k++) {
-        double theta = fmod(IVC_DEG + (double)k * dtheta, 720.0);
+        double theta = fmod(ivc + (double)k * dtheta, 720.0);
 
         double v_cc = vc_cc + area_cm2 * piston_x_mm(fmod(theta, 360.0), r_mm, l_mm) * 0.1;
         double v_m3 = v_cc * 1e-6;
@@ -268,18 +276,18 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         double g = gamma_of(t);
 
         /* heat released this step */
-        double xb0 = ignited ? wiebe(theta < IVC_DEG ? theta + 720.0 : theta, soc, burn_deg) : 0.0;
-        double xb1 = ignited ? wiebe((theta < IVC_DEG ? theta + 720.0 : theta) + dtheta, soc, burn_deg) : 0.0;
+        double xb0 = ignited ? wiebe(theta < ivc ? theta + 720.0 : theta, soc, burn_deg) : 0.0;
+        double xb1 = ignited ? wiebe((theta < ivc ? theta + 720.0 : theta) + dtheta, soc, burn_deg) : 0.0;
         double dq_burn = q_total * eff * (xb1 - xb0);
 
         /* heat lost to the walls (Woschni) */
         /* The gas is stirred by the piston, and once the charge is alight by
          * the flame as well, in proportion to how far combustion has pushed
          * the pressure above what compression alone would have reached. */
-        double p_motored = p_ivc * pow(out->v[(int)IVC_DEG] * 1e-6 / v_m3, 1.33);
+        double p_motored = p_ivc * pow(out->v[(int)ivc] * 1e-6 / v_m3, 1.33);
         double w_gas = 2.28 * sp;
         if (p > p_motored)
-            w_gas += 3.24e-3 * (swept_cc / out->v[(int)IVC_DEG]) * t_ivc *
+            w_gas += 3.24e-3 * (swept_cc / out->v[(int)ivc]) * t_ivc *
                      (p - p_motored) / p_ivc;
         double h = 3.26 * pow(bore_m, -0.2) * pow(p / 1000.0, 0.8) *
                    pow(t, -0.55) * pow(w_gas, 0.8);
@@ -342,28 +350,37 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         out->octane_required = f->octane_ron * pow(knock_full, 1.0 / 3.402);
 
     /* ---- the open part: blowdown, exhaust, intake ---------------------- */
-    double p_evo = out->p[(int)EVO_DEG];
-    for (int i = (int)EVO_DEG; i <= 360; i++) {
-        double decay = exp(-((double)i - EVO_DEG) / 9.0);
+    double p_evo = out->p[(int)evo];
+    for (int i = (int)evo; i <= 360; i++) {
+        double decay = exp(-((double)i - evo) / 9.0);
         out->p[i] = in->p_exhaust_kpa + (p_evo - in->p_exhaust_kpa) * decay;
-        out->t[i] = out->t[(int)EVO_DEG] * pow(out->p[i] / (p_evo > 1.0 ? p_evo : 1.0), 0.28);
+        out->t[i] = out->t[(int)evo] * pow(out->p[i] / (p_evo > 1.0 ? p_evo : 1.0), 0.28);
         out->xb[i] = 1.0;
     }
     /* Pressure the trapped charge has with the piston at the bottom. A badly
      * filled cylinder spends the whole intake stroke pulling against a
      * vacuum, which is where a throttled engine loses its efficiency. */
     double p_bdc = m_total * R_AIR * t_ivc / (out->v[540] * 1e-6) / 1000.0;
-    for (int i = 361; i < (int)IVC_DEG; i++) {
+    for (int i = 361; i < (int)ivc; i++) {
         /* Drawing air through the inlet costs a little more pressure as the
          * engine spins faster. It has recovered by the time the piston stops
          * at the bottom. */
         double loss = 0.3 * (in->rpm / 6000.0) * (in->rpm / 6000.0);
         double open = (i < 540) ? sin((double)(i - 360) * ENGINR_PI / 180.0) : 0.0;
-        double back = (i > 540) ? (double)(i - 540) / (IVC_DEG - 540.0) : 0.0;
+        double back = (i > 540) ? (double)(i - 540) / (ivc - 540.0) : 0.0;
         out->p[i] = p_bdc * (1.0 - clampd(loss, 0.0, 0.8) * open)
                   + (p_ivc / 1000.0 - p_bdc) * back;
         out->t[i] = t_ivc;
         out->xb[i] = 0.0;
+    }
+    /* With a breathing model behind it there is no need to guess at any of
+     * that: use the pressures it actually found. The degree the exhaust opens
+     * on belongs to the closed cycle, and is what the breathing starts from. */
+    if (br) {
+        for (int i = (int)evo + 1; i < (int)ivc; i++) {
+            out->p[i] = br->p_kpa[i];
+            out->t[i] = br->t_k[i];
+        }
     }
     for (int i = 0; i < CYCLE_SAMPLES; i++) {
         if (out->p[i] <= 0.0) out->p[i] = in->p_intake_kpa;
@@ -379,7 +396,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         double dv = (out->v[i + 1] - out->v[i]) * 1e-6;         /* m^3 */
         double pm = (out->p[i] + out->p[i + 1]) * 0.5 * 1000.0; /* Pa  */
         double dw = pm * dv;
-        bool closed = (i >= (int)IVC_DEG) || (i < (int)EVO_DEG);
+        bool closed = (i >= (int)ivc) || (i < (int)evo);
         if (closed) w_closed += dw; else w_open += dw;
     }
     double vd_m3 = swept_cc * 1e-6;

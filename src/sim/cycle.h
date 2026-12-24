@@ -31,6 +31,8 @@ typedef enum IgnitionMode {
     IGN_COMPRESSION            /* the heat of compression lights it      */
 } IgnitionMode;
 
+struct BreathTrace;
+
 typedef struct CycleInputs {
     /* geometry */
     double bore_mm, stroke_mm, rod_mm;
@@ -50,6 +52,12 @@ typedef struct CycleInputs {
     double p_exhaust_kpa;
     double t_wall_k;
     double oxygen_fraction;     /* 0.209 for dry air; humidity dilutes it */
+
+    bool   motored;             /* turn it over without lighting anything */
+
+    /* What the breathing model worked out. NULL falls back on `ve`, fixed
+     * valve timing and a rough guess at the gas exchange. */
+    const struct BreathTrace *breath;
 } CycleInputs;
 
 typedef struct CycleResult {

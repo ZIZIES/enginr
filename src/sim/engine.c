@@ -183,7 +183,10 @@ void engine_build(const Scene *s, EngineModel *m)
     m->rod_mm = complete ? rod_sum / complete : 130.0;
 
     int with_piston = 0;
-    for (int c = 0; c < throws; c++) if (m->cyl[c].piston_index >= 0) with_piston++;
+    for (int c = 0; c < throws; c++) {
+        m->cyl[c].fires = m->cyl[c].piston_index >= 0;
+        if (m->cyl[c].fires) with_piston++;
+    }
     m->piston_count = with_piston;
 
     m->displacement_cc = kin_swept_volume_cc(m->bore_mm, m->stroke_mm) * (double)(with_piston ? with_piston : complete);

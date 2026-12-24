@@ -1245,7 +1245,11 @@ static void test_dyno_sweep_shape(void)
     base_cycle_inputs(&ci);
 
     DynoResult d;
-    dyno_sweep(&ci, 4, 1.0, 1500.0, 7000.0, &d);
+    EngineSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.cyc = ci;
+    spec.firing = 4;
+    dyno_sweep(&spec, 1.0, 1500.0, 7000.0, &d);
 
     check(d.count == DYNO_MAX_POINTS, "sweep produced a full set of points (%d)", d.count);
 
@@ -1354,7 +1358,6 @@ static void setup_headless_app(AppState *app, const char *preset_id)
     app->fuel_index            = fuel_index("gasoline");
     app->ignition_mode          = IGN_SPARK;
     app->lambda                 = 1.0f;
-    app->volumetric_efficiency  = 0.85f;
     app->spark_advance_deg      = 16.0f;
     atmosphere_defaults(&app->atmo);
     app->block_temp_c = app->atmo.temperature_c;
@@ -1555,6 +1558,242 @@ static int find_part(const Scene *s, const char *id)
     for (int i = 0; i < s->count; i++)
         if (strcmp(part_inst_def(&s->parts[i])->id, id) == 0) return i;
     return -1;
+}
+
+/* ------------------------------------------------- parts that matter */
+
+/* Too big for the stack, and only one is ever needed at a time. */
+static AppState      g_parts_app;
+static EngineSolution g_parts_sol;
+
+/* A warm preset with the simulation solved once. */
+static AppState *warm_preset(const char *id)
+{
+    AppState *app = &g_parts_app;
+    memset(app, 0, sizeof(*app));
+    scene_init(&app->scene);
+    preset_build(&app->scene, preset_index(id));
+    app->fuel_index        = fuel_index("gasoline");
+    app->ignition_mode     = IGN_SPARK;
+    app->lambda            = 1.0f;
+    app->spark_advance_deg = 10.0f;
+    app->rpm               = 3000.0f;
+    app->block_temp_c      = 90.0;
+    atmosphere_defaults(&app->atmo);
+    engine_build(&app->scene, &app->engine);
+    app_update_combustion(app);
+    return app;
+}
+
+static void resolve(AppState *app)
+{
+    engine_build(&app->scene, &app->engine);
+    app_update_combustion(app);
+}
+
+static double torque_at(const EngineSpec *spec, double rpm)
+{
+    engine_solve(spec, rpm, 1.0, NULL, &g_parts_sol);
+    return g_parts_sol.perf.brake_torque_nm;
+}
+
+static void set_all(Scene *s, const char *id, const char *key, float v)
+{
+    for (int i = 0; i < s->count; i++) {
+        const PartDef *d = part_inst_def(&s->parts[i]);
+        if (strcmp(d->id, id) != 0) continue;
+        for (int k = 0; k < d->param_count; k++)
+            if (strcmp(d->params[k].key, key) == 0) s->parts[i].params[k] = v;
+    }
+}
+
+static void test_every_part_is_needed(void)
+{
+    printf("fitment: take any one part away and the engine dies\n");
+    static const struct { const char *part, *word; } need[] = {
+        { "cylinder_block", "block" },   { "cylinder_head", "head" },
+        { "intake_valve", "intake valve" }, { "exhaust_valve", "exhaust valve" },
+        { "valve_spring", "spring" },    { "camshaft", "cam" },
+        { "spark_plug", "spark plug" },  { "ignition_coil", "coil" },
+        { "injector", "fuel" },          { "fuel_pump", "pump" },
+        { "fuel_tank", "tank" },
+    };
+    for (int n = 0; n < (int)(sizeof(need) / sizeof(need[0])); n++) {
+        AppState *app = warm_preset("single");
+        double before = app->perf.brake_torque_nm;
+        for (int i = find_part(&app->scene, need[n].part); i >= 0; i = find_part(&app->scene, need[n].part))
+            scene_remove(&app->scene, i);
+        resolve(app);
+        check(before > 30.0 && app->perf.brake_torque_nm < 0.0 && app->perf.fuel_flow_kg_h == 0.0,
+              "without %s: %.1f Nm becomes %.1f and it burns nothing",
+              need[n].part, before, app->perf.brake_torque_nm);
+        check(strstr(app->cycle.note, need[n].word) != NULL, "and it says why: %s", app->cycle.note);
+    }
+}
+
+static void test_one_dead_cylinder(void)
+{
+    printf("fitment: one missing plug kills one cylinder\n");
+    AppState *app = warm_preset("inline4");
+    check(app->fitment.firing == 4, "all four fire to begin with (%d)", app->fitment.firing);
+    double all = app->perf.brake_torque_nm;
+    scene_remove(&app->scene, find_part(&app->scene, "spark_plug"));
+    resolve(app);
+    double three = app->perf.brake_torque_nm;
+    check(app->fitment.firing == 3 && app->fitment.motored == 1, "three fire and one is dragged round");
+    check(three > 0.60 * all && three < 0.76 * all, "it costs a bit over a quarter: %.0f to %.0f Nm", all, three);
+
+    int dead = -1;
+    for (int c = 0; c < 4; c++) if (!app->engine.cyl[c].fires) dead = c;
+    check(dead >= 0 && app_cylinder_cycle(app, dead)->peak_p_kpa < 0.6 * app->cycle.peak_p_kpa,
+          "the dead one only sees compression pressure");
+}
+
+static void test_diesel_needs_no_spark(void)
+{
+    printf("fitment: compression ignition needs no plug or coil\n");
+    AppState *app = warm_preset("single");
+    scene_remove(&app->scene, find_part(&app->scene, "ignition_coil"));
+    scene_remove(&app->scene, find_part(&app->scene, "spark_plug"));
+    app->ignition_mode = IGN_COMPRESSION;
+    resolve(app);
+    check(app->fitment.firing == 1, "it still counts as complete");
+    app->ignition_mode = IGN_SPARK;
+    resolve(app);
+    check(app->fitment.firing == 0, "but not once it is asked to run on a spark");
+}
+
+static void test_power_curve_shape(void)
+{
+    printf("breathing: the torque curve looks like a real engine's\n");
+    for (int p = 0; p < preset_count(); p++) {
+        AppState *app = warm_preset(preset_at(p)->id);
+        const EngineSpec *spec = &app->fitment.spec;
+        double best_t = 0.0, best_p = 0.0, rpm_t = 0.0, rpm_p = 0.0, ve_max = 0.0, bmep_max = 0.0;
+        for (double rpm = 1000.0; rpm <= 9000.0; rpm += 500.0) {
+            double t = torque_at(spec, rpm);
+            if (t > best_t) { best_t = t; rpm_t = rpm; }
+            if (g_parts_sol.perf.brake_power_kw > best_p) { best_p = g_parts_sol.perf.brake_power_kw; rpm_p = rpm; }
+            if (g_parts_sol.ve > ve_max) ve_max = g_parts_sol.ve;
+            if (g_parts_sol.perf.bmep_kpa > bmep_max) bmep_max = g_parts_sol.perf.bmep_kpa;
+        }
+        const char *id = preset_at(p)->id;
+        check(rpm_t >= 2000.0 && rpm_t <= 5000.0, "%s: torque peaks mid-range (%.0f Nm at %.0f)", id, best_t, rpm_t);
+        check(rpm_p > rpm_t && rpm_p <= 7500.0, "%s: power peaks later (%.0f kW at %.0f)", id, best_p, rpm_p);
+        check(torque_at(spec, 8500.0) < 0.6 * best_t, "%s: and it is out of breath by 8500", id);
+        check(ve_max > 0.85 && ve_max < 1.05, "%s: best volumetric efficiency %.2f", id, ve_max);
+        torque_at(spec, 4000.0);
+        const BreathTrace *b = &g_parts_sol.breath;
+        double burnt = b->m_burnt_kg / (b->m_burnt_kg + b->m_fresh_kg);
+        check(b->t_k[b->evo_deg] > 1200.0 && burnt < 0.10, "%s: the exhaust leaves hot (%.0f K) and nearly all of it leaves (%.0f%% stays)",
+              id, b->t_k[b->evo_deg], burnt * 100.0);
+        check(bmep_max > 900.0 && bmep_max < 1300.0, "%s: best BMEP %.0f kPa", id, bmep_max);
+    }
+}
+
+static void test_airway_parts_shape_the_curve(void)
+{
+    printf("breathing: valves, cam, runners, throttle, filter, muffler\n");
+    AppState *app = warm_preset("inline4");
+    Scene *s = &app->scene;
+    double low = torque_at(&app->fitment.spec, 1500.0), high = torque_at(&app->fitment.spec, 6500.0);
+
+    set_all(s, "intake_valve", "head", 30.0f);
+    resolve(app);
+    check(torque_at(&app->fitment.spec, 6500.0) < 0.85 * high, "small intake valves choke the top end");
+
+    app = warm_preset("inline4");
+    set_all(s, "camshaft", "duration", 290.0f);
+    resolve(app);
+    double cam_low = torque_at(&app->fitment.spec, 1500.0), cam_high = torque_at(&app->fitment.spec, 6500.0);
+    check(cam_high > 1.25 * high, "a long cam helps at 6500 rpm (%.0f to %.0f Nm)", high, cam_high);
+    check(cam_low < 0.97 * low, "and hurts at 1500 (%.0f to %.0f Nm)", low, cam_low);
+
+    app = warm_preset("inline4");
+    set_all(s, "intake_manifold", "run_len", 450.0f);
+    resolve(app);
+    double long_low = torque_at(&app->fitment.spec, 2500.0), long_high = torque_at(&app->fitment.spec, 6500.0);
+    set_all(s, "intake_manifold", "run_len", 100.0f);
+    resolve(app);
+    double short_low = torque_at(&app->fitment.spec, 2500.0), short_high = torque_at(&app->fitment.spec, 6500.0);
+    check(long_low > 1.02 * short_low && short_high > 1.04 * long_high,
+          "long runners win at 2500 (%.0f v %.0f), short ones at 6500 (%.0f v %.0f)",
+          long_low, short_low, short_high, long_high);
+
+    app = warm_preset("inline4");
+    double open_t = torque_at(&app->fitment.spec, 3000.0), open_pump = g_parts_sol.fire.pmep_kpa;
+    set_all(s, "throttle_body", "opening", 15.0f);
+    resolve(app);
+    double shut_t = torque_at(&app->fitment.spec, 3000.0);
+    check(shut_t < 0.5 * open_t, "a nearly shut throttle cuts torque (%.0f to %.0f Nm)", open_t, shut_t);
+    check(g_parts_sol.breath.manifold_kpa < 60.0 && g_parts_sol.fire.pmep_kpa < open_pump - 20.0,
+          "by pulling a vacuum it has to pump against (%.0f kPa)", g_parts_sol.breath.manifold_kpa);
+
+    app = warm_preset("inline4");
+    double clean = torque_at(&app->fitment.spec, 5500.0);
+    set_all(s, "air_filter", "dia", 60.0f);
+    set_all(s, "air_filter", "length", 50.0f);
+    set_all(s, "air_filter", "restr", 0.5f);
+    resolve(app);
+    check(torque_at(&app->fitment.spec, 5500.0) < 0.97 * clean, "a tiny clogged filter costs power");
+
+    app = warm_preset("inline4");
+    EngineSpec quiet = app->fitment.spec;
+    quiet.air.back_k += 1.0 + 25.0;
+    quiet.air.back_area_mm2 = 0.25 * ENGINR_PI * 45.0 * 45.0;
+    check(torque_at(&quiet, 5500.0) < clean, "so does a restrictive muffler");
+}
+
+static void test_supply_limits(void)
+{
+    printf("supply: fuel, springs, spark and gasket\n");
+    AppState *app = warm_preset("inline4");
+    Scene *s = &app->scene;
+    torque_at(&app->fitment.spec, 5000.0);
+    check(!g_parts_sol.fuel_limited && !g_parts_sol.weak_spark && g_parts_sol.float_loss == 0.0,
+          "the stock engine keeps up at 5000 rpm");
+
+    set_all(s, "injector", "flow", 70.0f);
+    resolve(app);
+    torque_at(&app->fitment.spec, 5000.0);
+    check(g_parts_sol.fuel_limited && g_parts_sol.lambda > 1.2, "small injectors run it lean (lambda %.2f)", g_parts_sol.lambda);
+
+    app = warm_preset("inline4");
+    double stock = app->fitment.spec.float_rpm;
+    set_all(s, "valve_spring", "rate", 12.0f);
+    resolve(app);
+    check(app->fitment.spec.float_rpm < 0.65 * stock, "soft springs float at %.0f rpm, not %.0f",
+          app->fitment.spec.float_rpm, stock);
+
+    app = warm_preset("inline4");
+    set_all(s, "ignition_coil", "kv", 10.0f);
+    set_all(s, "spark_plug", "gap", 1.5f);
+    resolve(app);
+    check(app->solution.weak_spark && app->perf.brake_torque_nm < 0.0,
+          "a weak coil cannot jump a wide gap (%.0f kV needed)", app->solution.kv_needed);
+
+    app = warm_preset("inline4");
+    double sealed = app->perf.brake_torque_nm;
+    app->fitment.spec.leak = 0.10;
+    check(torque_at(&app->fitment.spec, 3000.0) < 0.95 * sealed, "a leaking head joint costs torque");
+}
+
+static void test_solve_cache(void)
+{
+    printf("solve: remembering an answer never changes it\n");
+    AppState *app = warm_preset("inline4");
+    static SolveCache cache;
+    static EngineSolution a, b;
+    memset(&cache, 0, sizeof(cache));
+    int wrong = 0;
+    for (int i = 0; i < 6; i++) {
+        double rpm = 2000.0 + 1500.0 * (i % 3);
+        engine_solve(&app->fitment.spec, rpm, 1.0, &cache, &a);
+        engine_solve(&app->fitment.spec, rpm, 1.0, &cache, &a);
+        engine_solve(&app->fitment.spec, rpm, 1.0, NULL, &b);
+        if (fabs(a.perf.brake_torque_nm - b.perf.brake_torque_nm) > 1e-9) wrong++;
+    }
+    check(wrong == 0, "cached and fresh agree at every speed (%d differ)", wrong);
 }
 
 /* -------------------------------------------------- against real engines */
@@ -2384,7 +2623,6 @@ static void test_project_save_load_roundtrip(void)
     app.fuel_index = fuel_index("diesel");
     app.ignition_mode = IGN_COMPRESSION;
     app.lambda = 1.15f;
-    app.volumetric_efficiency = 0.91f;
     app.spark_advance_deg = 22.0f;
     app.rpm = 4200.0f;
     atmosphere_defaults(&app.atmo);
@@ -2484,6 +2722,13 @@ int selftest_run(void)
     test_rod_loads();
     test_failure_does_not_trigger_normally();
     test_failure_triggers_on_overrev();
+    test_every_part_is_needed();
+    test_one_dead_cylinder();
+    test_diesel_needs_no_spark();
+    test_power_curve_shape();
+    test_airway_parts_shape_the_curve();
+    test_supply_limits();
+    test_solve_cache();
     test_firing_happens_at_tdc();
     test_filling_sets_pressure();
     test_evaporation_cools_the_charge();

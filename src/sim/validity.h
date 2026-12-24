@@ -25,7 +25,7 @@ typedef struct ValidityIssue {
     char message[200];
 } ValidityIssue;
 
-#define VALIDITY_MAX_ISSUES 16
+#define VALIDITY_MAX_ISSUES 24
 
 typedef struct ValidityReport {
     ValidityIssue issues[VALIDITY_MAX_ISSUES];
