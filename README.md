@@ -7,6 +7,8 @@ Enginr is a desktop app written in C11 with [raylib](https://www.raylib.com) and
 together in a 3D viewport, pick a fuel, and it solves the combustion cycle for the engine you
 actually built.
 
+![The inline four preset running at 3000 rpm](docs/screenshot.png)
+
 ## What it does
 
 - **Building:** 55 parts with editable dimensions. Parts snap together at mount points, with
@@ -121,11 +123,6 @@ as something to machine parts from.
 | `src/export/` | OpenSCAD, STL, CSV and case generation |
 | `src/audio/` | Exhaust note |
 | `src/app/` | App state, projects, presets, undo, self-tests |
-
-## Known issues
-
-- In the presets, the crank, rods and pistons sit offset from the block's bores, and the fuel
-  tank is placed far away from the engine. This is only visual and does not affect the simulation results.
 
 ## License
 
