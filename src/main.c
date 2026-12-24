@@ -311,7 +311,7 @@ static void report(AppState *app, const CliOptions *o)
            app->weather.snow_intensity * 100.0f, app->weather.wind_speed_ms);
 
     printf("\nThermal\n");
-    printf("  block temperature  %.1f C\n", app->block_temp_c);
+    printf("  block temperature  %.1f C%s\n", app->block_temp_c, app->seized ? "  (SEIZED)" : "");
     printf("  heat rejected      %.0f W  (h = %.0f W/m2K)\n",
            app->thermal_now.heat_out_watts, app->thermal_now.convection_coeff);
     printf("  oil friction mult. %.2fx%s\n", app->friction_multiplier,
@@ -552,7 +552,9 @@ int main(int argc, char **argv)
     }
 
     int frame = 0;
-    while (!WindowShouldClose() && !app.should_quit) {
+    while (!app.should_quit) {
+        if (WindowShouldClose()) app_request_discard(&app, DISCARD_QUIT, 0);
+        if (app.should_quit) break;
         app_frame(&app);
         if (opt.shot && ++frame >= opt.shot_frames) {
             /* raylib's TakeScreenshot() drops the directory part, so grab

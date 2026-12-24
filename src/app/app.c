@@ -54,6 +54,7 @@ void app_init(AppState *app)
     app->friction_multiplier    = thermal_friction_multiplier(app->block_temp_c);
     app->water_ingested         = 0.0;
     app->hydrolocked            = false;
+    app->seized                 = false;
     app->thermal_history_count  = 0;
     app->thermal_history_pos    = 0;
     app->thermal_history_accum  = 0.0;
@@ -73,8 +74,7 @@ void app_init(AppState *app)
     app->explode_factor    = 0.0f;
     app->failed            = false;
     app->fail_cylinder     = -1;
-    app->fail_rod_index    = -1;
-    app->fail_piston_index = -1;
+    app->fail_rod_uid      = 0;
 
     app->viewport         = (Rectangle){ 0.0f, 0.0f, 16.0f, 16.0f };
     app->viewport_hovered = false;
@@ -86,6 +86,10 @@ void app_init(AppState *app)
     app->snap_valid       = false;
     app->show_about       = false;
     app->should_quit      = false;
+    app->discard_action     = DISCARD_NONE;
+    app->show_discard_modal = false;
+    app->swept_deg          = 0.0;
+    app_mark_saved(app);
     app->status_msg[0]    = '\0';
     app->status_msg_time  = 0.0;
 
@@ -120,9 +124,31 @@ void app_shutdown(AppState *app)
 
 /* ------------------------------------------------------------- transport */
 
-void app_sim_run(AppState *app)   { app->sim_state = SIM_RUNNING; app_status(app, "Running"); }
+const char *app_blocked_reason(const AppState *app)
+{
+    if (app->failed)      return "A connecting rod is broken: reset the simulation to repair it";
+    if (app->hydrolocked) return "Hydrolocked: reset the simulation to drain the cylinders";
+    if (app->seized)      return "Seized from overheating: reset the simulation to repair it";
+    return NULL;
+}
+
+void app_sim_run(AppState *app)
+{
+    const char *why = app_blocked_reason(app);
+    if (why) { app_status(app, "%s", why); return; }
+    app->sim_state = SIM_RUNNING;
+    app_status(app, "Running");
+}
+
 void app_sim_pause(AppState *app) { if (app->sim_state == SIM_RUNNING) { app->sim_state = SIM_PAUSED; app_status(app, "Paused"); } }
-void app_sim_step(AppState *app)  { app->step_request = true; if (app->sim_state == SIM_RUNNING) app->sim_state = SIM_PAUSED; }
+
+void app_sim_step(AppState *app)
+{
+    const char *why = app_blocked_reason(app);
+    if (why) { app_status(app, "%s", why); return; }
+    app->step_request = true;
+    if (app->sim_state == SIM_RUNNING) app->sim_state = SIM_PAUSED;
+}
 
 void app_sim_reset(AppState *app)
 {
@@ -137,6 +163,7 @@ void app_sim_reset(AppState *app)
     app->block_temp_c   = app->atmo.temperature_c;
     app->water_ingested = 0.0;
     app->hydrolocked    = false;
+    app->seized         = false;
     app->thermal_history_count = 0;
     app->thermal_history_pos   = 0;
     app->thermal_history_accum = 0.0;
@@ -146,16 +173,120 @@ void app_sim_reset(AppState *app)
 
 /* --------------------------------------------------------------- editing */
 
+/* Index of the broken rod if its old joint can still be put back: the rod and
+ * whatever it was on both still exist, the user has not already joined it to
+ * something else, and nothing else has taken its place. Otherwise -1. */
+static int mendable_rod(const AppState *app)
+{
+    if (!app->failed) return -1;
+    int ri = scene_index_of_uid(&app->scene, app->fail_rod_uid);
+    if (ri < 0 || app->scene.parts[ri].link.parent_uid != 0) return -1;
+    int parent = scene_index_of_uid(&app->scene, app->fail_saved_link.parent_uid);
+    if (parent < 0 || !scene_mount_is_free(&app->scene, parent, app->fail_saved_link.parent_mount_def,
+                                           app->fail_saved_link.parent_mount_copy)) return -1;
+    return ri;
+}
+
+/* A broken rod is something the simulation did, not something the user
+ * built, so undo history and saved files have to record the engine in one
+ * piece. These put the joint back for just long enough to take the copy. */
+static int mend_begin(AppState *app, PartInstance *broken)
+{
+    int ri = mendable_rod(app);
+    if (ri < 0) return -1;
+    *broken = app->scene.parts[ri];
+    app->scene.parts[ri].link = app->fail_saved_link;
+    app->scene.parts[ri].rot  = app->fail_saved_rot;
+    return ri;
+}
+
+static void mend_end(AppState *app, int ri, const PartInstance *broken)
+{
+    if (ri >= 0) app->scene.parts[ri] = *broken;
+}
+
 void app_commit(AppState *app, const char *label)
 {
+    PartInstance broken;
+    int ri = mend_begin(app, &broken);
     undo_commit(&app->undo, &app->scene, label);
+    mend_end(app, ri, &broken);
     app->scene.dirty = true;
 }
 
+/* The settings a project file stores beside the parts, apart from rpm, which
+ * is a throttle position rather than work worth protecting. */
+static void operating_point(const AppState *app, double out[OPERATING_POINT_LEN])
+{
+    int n = 0;
+    out[n++] = app->fuel_index;
+    out[n++] = (double)app->ignition_mode;
+    out[n++] = app->lambda;
+    out[n++] = app->volumetric_efficiency;
+    out[n++] = app->spark_advance_deg;
+    out[n++] = app->atmo.temperature_c;
+    out[n++] = app->atmo.sea_level_pressure_kpa;
+    out[n++] = app->atmo.altitude_m;
+    out[n++] = app->atmo.relative_humidity_pct;
+    out[n++] = app->weather.sun_intensity;
+    out[n++] = app->weather.rain_intensity;
+    out[n++] = app->weather.snow_intensity;
+    out[n++] = app->weather.wind_speed_ms;
+    while (n < OPERATING_POINT_LEN) out[n++] = 0.0;
+}
+
+void app_mark_saved(AppState *app)
+{
+    app->scene.dirty = false;
+    operating_point(app, app->saved_point);
+}
+
+bool app_has_unsaved_work(const AppState *app)
+{
+    bool has_file = app->scene.path[0] != '\0';
+    if (app->scene.dirty && (app->scene.count > 0 || has_file)) return true;
+    if (!has_file) return false;      /* sliders alone are not a project yet */
+
+    double now[OPERATING_POINT_LEN];
+    operating_point(app, now);
+    return memcmp(now, app->saved_point, sizeof(now)) != 0;
+}
+
+static void discard_perform(AppState *app)
+{
+    DiscardAction action = app->discard_action;
+    app->discard_action = DISCARD_NONE;
+    switch (action) {
+    case DISCARD_NEW:    app_new_project(app); break;
+    case DISCARD_PRESET: app_load_preset(app, app->discard_preset); break;
+    case DISCARD_OPEN:   app_open_project_dialog(app); break;
+    case DISCARD_QUIT:   app->should_quit = true; break;
+    case DISCARD_NONE:
+    default:             break;
+    }
+}
+
+void app_request_discard(AppState *app, DiscardAction action, int preset_index)
+{
+    app->discard_action = action;
+    app->discard_preset = preset_index;
+    if (!app_has_unsaved_work(app)) { discard_perform(app); return; }
+    /* Closing the window can land while a file dialog is up. */
+    app->file_dialog.open   = false;
+    app->file_dialog_action = FILE_ACTION_NONE;
+    app->show_discard_modal = true;
+}
+
+void app_discard_proceed(AppState *app) { discard_perform(app); }
+void app_discard_cancel(AppState *app)  { app->discard_action = DISCARD_NONE; }
+void app_discard_save(AppState *app)    { app_save_project(app); }
+
 void app_new_project(AppState *app)
 {
+    app_clear_failure(app);
     scene_clear(&app->scene);
     undo_reset(&app->undo, &app->scene);
+    app_mark_saved(app);
     app_sim_reset(app);
     app_status(app, "New project");
 }
@@ -163,8 +294,10 @@ void app_new_project(AppState *app)
 void app_load_preset(AppState *app, int index)
 {
     const EnginePreset *p = preset_at(index);
+    app_clear_failure(app);
     if (!p || !preset_build(&app->scene, index)) { app_status(app, "Could not build that preset"); return; }
     undo_reset(&app->undo, &app->scene);
+    app_mark_saved(app);
     app_sim_reset(app);
     engine_build(&app->scene, &app->engine);
     app_frame_selection(app);
@@ -209,15 +342,31 @@ void app_save_project_as_dialog(AppState *app)
     app->file_dialog_action = FILE_ACTION_SAVE_PROJECT;
 }
 
+static void save_to(AppState *app, const char *path)
+{
+    PartInstance broken;
+    int ri = mend_begin(app, &broken);
+    bool ok = project_save(app, path);
+    mend_end(app, ri, &broken);
+
+    if (!ok) {
+        /* Whatever was waiting on this save must not go ahead without it. */
+        app->discard_action = DISCARD_NONE;
+        app_show_error(app, "Save Failed", "Could not write %s. Nothing was saved. Check that the "
+                       "folder exists, that you can write to it and that the disk is not full.", path);
+        return;
+    }
+    if (path != app->scene.path)
+        snprintf(app->scene.path, sizeof(app->scene.path), "%s", path);
+    app_mark_saved(app);
+    app_status(app, "Saved %s", app->scene.path);
+    discard_perform(app);
+}
+
 void app_save_project(AppState *app)
 {
     if (!app->scene.path[0]) { app_save_project_as_dialog(app); return; }
-    if (project_save(app, app->scene.path)) {
-        app->scene.dirty = false;
-        app_status(app, "Saved %s", app->scene.path);
-    } else {
-        app_status(app, "Could not save %s", app->scene.path);
-    }
+    save_to(app, app->scene.path);
 }
 
 void app_export_scad_dialog(AppState *app)
@@ -255,18 +404,13 @@ void app_handle_file_dialog_result(AppState *app, const char *path)
             app_frame_selection(app);
             app_status(app, "Opened %s", app->scene.name);
         } else {
-            app_status(app, "Could not open %s", path);
+            app_show_error(app, "Could Not Open", "%s is not a project this version of enginr can read. "
+                           "The project you had open has not been touched.", path);
         }
         break;
 
     case FILE_ACTION_SAVE_PROJECT:
-        if (project_save(app, path)) {
-            snprintf(app->scene.path, sizeof(app->scene.path), "%s", path);
-            app->scene.dirty = false;
-            app_status(app, "Saved %s", path);
-        } else {
-            app_status(app, "Could not save %s", path);
-        }
+        save_to(app, path);
         break;
 
     case FILE_ACTION_EXPORT_SCAD:
@@ -279,7 +423,8 @@ void app_handle_file_dialog_result(AppState *app, const char *path)
         snprintf(scad_path, sizeof(scad_path), "%s", path);
         size_t l = strlen(scad_path);
         if (l > 4 && strcmp(scad_path + l - 4, ".stl") == 0) scad_path[l - 4] = '\0';
-        strncat(scad_path, ".scad", sizeof(scad_path) - strlen(scad_path) - 1);
+        /* Not plain .scad: that could be one the user exported and edited. */
+        strncat(scad_path, "_stl.scad", sizeof(scad_path) - strlen(scad_path) - 1);
 
         char err[512];
         ExportResult er = stl_export(&app->scene, scad_path, path, err, sizeof(err));
@@ -338,16 +483,32 @@ void app_duplicate_selection(AppState *app)
     app_status(app, "Duplicated %d part%s", n, n == 1 ? "" : "s");
 }
 
+/* A snapshot is the whole scene, including where it was saved at the time.
+ * Which file is open is not an edit, so it survives going back and forth. */
+static void step_history(AppState *app, bool (*step)(UndoStack *, Scene *))
+{
+    char path[sizeof(app->scene.path)];
+    memcpy(path, app->scene.path, sizeof(path));
+
+    app_clear_failure(app);
+    step(&app->undo, &app->scene);
+
+    memcpy(app->scene.path, path, sizeof(path));
+    app->scene.dirty = true;
+}
+
 void app_undo(AppState *app)
 {
-    if (undo_undo(&app->undo, &app->scene)) app_status(app, "Undo");
-    else                                    app_status(app, "Nothing to undo");
+    if (!undo_can_undo(&app->undo)) { app_status(app, "Nothing to undo"); return; }
+    step_history(app, undo_undo);
+    app_status(app, "Undo");
 }
 
 void app_redo(AppState *app)
 {
-    if (undo_redo(&app->undo, &app->scene)) app_status(app, "Redo");
-    else                                    app_status(app, "Nothing to redo");
+    if (!undo_can_redo(&app->undo)) { app_status(app, "Nothing to redo"); return; }
+    step_history(app, undo_redo);
+    app_status(app, "Redo");
 }
 
 void app_set_view_mode(AppState *app, ViewMode mode)
@@ -461,6 +622,13 @@ void app_update_thermal(AppState *app, float dt_s)
 
     thermal_step(&app->block_temp_c, &ti, &app->thermal_now);
 
+    if (app->block_temp_c >= THERMAL_SEIZE_C && app->sim_state == SIM_RUNNING && !app->seized) {
+        app->seized = true;
+        app_sim_pause(app);
+        app_status(app, "Seized: the block reached %.0f C and the pistons stuck in their bores",
+                   app->block_temp_c);
+    }
+
     /* Sample a handful of times a second into the rolling history buffer. */
     app->thermal_history_accum += (double)dt_s;
     if (app->thermal_history_accum >= 0.25) {
@@ -530,8 +698,7 @@ static void trigger_failure(AppState *app, int cylinder)
 
     app->failed          = true;
     app->fail_cylinder    = cylinder;
-    app->fail_rod_index   = cy->rod_index;
-    app->fail_piston_index = cy->piston_index;
+    app->fail_rod_uid     = app->scene.parts[cy->rod_index].uid;
     app->fail_sim_time    = app->sim_time;
 
     /* Sever the rod from the crank -- the piston stays linked to the rod,
@@ -539,14 +706,15 @@ static void trigger_failure(AppState *app, int cylinder)
      * position, just now the rod itself is free rather than jointed. The
      * joint is snapshotted first so a reset can restore it exactly rather
      * than guessing which journal a since-flown-away rod used to sit on. */
+    bool was_dirty = app->scene.dirty;
     app->fail_saved_link = app->scene.parts[cy->rod_index].link;
+    app->fail_saved_rot  = app->scene.parts[cy->rod_index].rot;
     scene_unlink(&app->scene, cy->rod_index);
+    app->scene.dirty = was_dirty;       /* breaking is not an edit */
 
     Vector3 v = estimate_pin_velocity(cy, app->crank_angle, (double)app->rpm);
     app->fail_rod_vel    = v;
-    app->fail_piston_vel = v;
     app->fail_rod_angvel    = (Vector3){ 420.0f, 260.0f, 180.0f };
-    app->fail_piston_angvel = (Vector3){ -300.0f, 190.0f, -240.0f };
 
     app_sim_pause(app);
     app_status(app, "Rod let go on cylinder %d: stress exceeded the material's yield", cylinder + 1);
@@ -571,7 +739,8 @@ void app_advance_failure(AppState *app, float dt_s)
 {
     if (!app->failed) return;
     if (dt_s > 0.05f) dt_s = 0.05f;
-    advance_failed_part(&app->scene, app->fail_rod_index, &app->fail_rod_vel, app->fail_rod_angvel, dt_s);
+    advance_failed_part(&app->scene, scene_index_of_uid(&app->scene, app->fail_rod_uid),
+                        &app->fail_rod_vel, app->fail_rod_angvel, dt_s);
     scene_resolve_links(&app->scene);   /* pulls the still-linked piston along with the rod's new position */
 }
 
@@ -621,6 +790,27 @@ void app_update_overlay_colors(AppState *app)
         app->part_temp_c[i] = estimate_part_temp_c(app, &app->scene.parts[i]);
 }
 
+/* Everything about one cylinder's rod that does not change with crank angle. */
+typedef struct RodSpec {
+    double cross_mm2, yield_mpa, moving_kg;
+} RodSpec;
+
+static double rod_stress_at(const AppState *app, const CylinderModel *cy, const RodSpec *rod,
+                            double crank_angle)
+{
+    double theta = fmod(crank_angle - cy->firing_deg, 720.0);
+    if (theta < 0.0) theta += 720.0;
+
+    SliderState st;
+    kin_solve(&cy->kin, crank_angle, (double)app->rpm, &st);
+
+    RodLoadResult rl;
+    loads_rod_instant(app->cycle.p[clampi((int)(theta + 0.5), 0, 720)], app->atmo_now.pressure_kpa,
+                      app->engine.bore_mm, rod->moving_kg, st.accel_ms2, st.tilt_deg,
+                      rod->cross_mm2, rod->yield_mpa, &rl);
+    return rl.stress_fraction;
+}
+
 void app_update_loads(AppState *app)
 {
     memset(app->rod_stress_fraction, 0, sizeof(app->rod_stress_fraction));
@@ -630,42 +820,48 @@ void app_update_loads(AppState *app)
     const EngineModel *em = &app->engine;
     double crank_worst = 0.0;
 
+    /* At 6000 rpm the crank turns 600 degrees between two frames. A rod does
+     * not get to skip the angles nobody drew, so check all of them, but
+     * never more than the one full cycle there is. */
+    const double step = 2.0;
+    double swept = clampd(app->swept_deg, 0.0, 720.0);
+    double   break_after = 1e30;
+    int      break_cyl   = -1;
+
     for (int c = 0; c < em->throw_count; c++) {
-        int ri = em->cyl[c].rod_index, pi = em->cyl[c].piston_index;
+        const CylinderModel *cy = &em->cyl[c];
+        int ri = cy->rod_index, pi = cy->piston_index;
         if (ri < 0 || pi < 0 || ri >= app->scene.count || pi >= app->scene.count) continue;
         if (app->failed && c == app->fail_cylinder) continue;   /* already gone */
 
-        double theta_c = app->crank_angle - em->cyl[c].firing_deg;
-        while (theta_c < 0.0)    theta_c += 720.0;
-        while (theta_c >= 720.0) theta_c -= 720.0;
-        int idx = (int)(theta_c + 0.5);
-        if (idx < 0) idx = 0; if (idx > 720) idx = 720;
-        double p_cyl_kpa = app->cycle.p[idx];
+        const PartInstance *rod = &app->scene.parts[ri];
+        RodSpec spec = {
+            .cross_mm2 = loads_rod_cross_section_mm2(part_inst_param_by_key(rod, "beam_w", 22.0f),
+                                                     part_inst_param_by_key(rod, "beam_t", 13.0f)),
+            .yield_mpa = material_info(part_inst_def(rod)->material)->yield_mpa,
+            .moving_kg = cy->recip_mass_kg,
+        };
 
-        SliderState st;
-        kin_solve(&em->cyl[c].kin, app->crank_angle, (double)app->rpm, &st);
+        double now = rod_stress_at(app, cy, &spec, app->crank_angle);
+        app->rod_stress_fraction[c] = now;
+        app->part_stress[ri] = (float)now;
+        app->part_stress[pi] = (float)now;
+        if (now > crank_worst) crank_worst = now;
 
-        const PartInstance *rod  = &app->scene.parts[ri];
-        const PartInstance *pist = &app->scene.parts[pi];
-        const PartDef *rod_def = part_inst_def(rod);
+        if (app->failed || app->sim_state != SIM_RUNNING) continue;
+        for (double a = 0.0; a <= swept && a < break_after; a += step) {
+            if (rod_stress_at(app, cy, &spec, app->crank_angle - swept + a) > 1.0) {
+                break_after = a;
+                break_cyl   = c;
+            }
+        }
+        if (now > 1.0 && swept < break_after) { break_after = swept; break_cyl = c; }
+    }
 
-        double beam_w = part_inst_param_by_key(rod, "beam_w", 22.0f);
-        double beam_t = part_inst_param_by_key(rod, "beam_t", 13.0f);
-        double cross  = loads_rod_cross_section_mm2(beam_w, beam_t);
-        double yield_mpa = material_info(rod_def->material)->yield_mpa;
-        double piston_mass = part_inst_mass(pist);
-
-        RodLoadResult rl;
-        loads_rod_instant(p_cyl_kpa, app->atmo_now.pressure_kpa, em->bore_mm,
-                          piston_mass, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
-
-        if (c < ENGINE_MAX_CYL) app->rod_stress_fraction[c] = rl.stress_fraction;
-        if (ri < SCENE_MAX_PARTS) app->part_stress[ri] = (float)rl.stress_fraction;
-        if (pi < SCENE_MAX_PARTS) app->part_stress[pi] = (float)rl.stress_fraction;
-        if (rl.stress_fraction > crank_worst) crank_worst = rl.stress_fraction;
-
-        if (!app->failed && app->sim_state == SIM_RUNNING && rl.stress_fraction > 1.0)
-            trigger_failure(app, c);
+    if (break_cyl >= 0) {
+        /* Stop the crank where it was when the rod went. */
+        app->crank_angle = fmod(app->crank_angle - swept + break_after + 720.0, 720.0);
+        trigger_failure(app, break_cyl);
     }
 
     /* The crankshaft is one rigid part serving every throw, so colour it by
@@ -692,16 +888,17 @@ void app_clear_failure(AppState *app)
 
     /* Repair: put the joint back exactly as it was and pull the rod (and
      * the piston still riding on it) back onto the crank. */
-    int ri = app->fail_rod_index;
-    if (ri >= 0 && ri < app->scene.count) {
+    int ri = mendable_rod(app);
+    if (ri >= 0) {
         app->scene.parts[ri].link = app->fail_saved_link;
+        app->scene.parts[ri].rot  = app->fail_saved_rot;
         scene_resolve_links(&app->scene);
     }
 
     app->failed = false;
     app->fail_cylinder = -1;
-    app->fail_rod_index = app->fail_piston_index = -1;
-    app->fail_rod_vel = app->fail_piston_vel = (Vector3){ 0, 0, 0 };
+    app->fail_rod_uid = 0;
+    app->fail_rod_vel = (Vector3){ 0, 0, 0 };
     memset(app->rod_stress_fraction, 0, sizeof(app->rod_stress_fraction));
 }
 
@@ -739,9 +936,7 @@ void app_update_flashes(AppState *app)
         while (theta_c < 0.0)    theta_c += 720.0;
         while (theta_c >= 720.0) theta_c -= 720.0;
 
-        int idx = (int)(theta_c + 0.5);
-        if (idx < 0) idx = 0; if (idx > 720) idx = 720;
-        double xb = cy->xb[idx];
+        double xb = cy->xb[clampi((int)(theta_c + 0.5), 0, 720)];
 
         float strength = (float)(4.0 * xb * (1.0 - xb));
         if (strength < 0.02f) continue;
@@ -809,9 +1004,9 @@ static void handle_shortcuts(AppState *app)
     }
     if (IsKeyPressed(KEY_PERIOD))   app_sim_step(app);
     if (mod && IsKeyPressed(KEY_R)) app_sim_reset(app);
-    if (mod && IsKeyPressed(KEY_Q)) app->should_quit = true;
-    if (mod && IsKeyPressed(KEY_N)) app_new_project(app);
-    if (mod && IsKeyPressed(KEY_O)) app_open_project_dialog(app);
+    if (mod && IsKeyPressed(KEY_Q)) app_request_discard(app, DISCARD_QUIT, 0);
+    if (mod && IsKeyPressed(KEY_N)) app_request_discard(app, DISCARD_NEW, 0);
+    if (mod && IsKeyPressed(KEY_O)) app_request_discard(app, DISCARD_OPEN, 0);
     if (mod && IsKeyPressed(KEY_S)) { if (shift) app_save_project_as_dialog(app); else app_save_project(app); }
 
     if (mod && IsKeyPressed(KEY_Z)) { if (shift) app_redo(app); else app_undo(app); }
@@ -1050,11 +1245,13 @@ void app_frame(AppState *app)
 
     /* 3. Advance the crankshaft. At n rpm it turns 6n degrees per second. */
     double deg_per_sec = (double)app->rpm * 6.0;
+    app->swept_deg = 0.0;
     if (app->sim_state == SIM_RUNNING) {
         double dt = (double)GetFrameTime();
         if (dt > 0.1) dt = 0.1;        /* never jump after a stall */
         app->sim_time    += dt;
-        app->crank_angle += deg_per_sec * dt;
+        app->swept_deg    = deg_per_sec * dt;
+        app->crank_angle += app->swept_deg;
     } else if (app->step_request) {
         app->crank_angle += app->step_degrees;
         if (deg_per_sec > 1e-6) app->sim_time += app->step_degrees / deg_per_sec;

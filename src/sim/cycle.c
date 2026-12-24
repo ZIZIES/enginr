@@ -86,16 +86,19 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     double p_int = in->p_intake_kpa * 1000.0;      /* Pa */
     double p_exh = in->p_exhaust_kpa * 1000.0;
 
-    /* Burnt gas left over from last time, still hot and taking up room. */
-    double f_res = clampd(1.0 / (out->compression_ratio - 1.0) *
-                          pow(p_exh / (p_int > 1.0 ? p_int : 1.0), 1.0 / 1.35), 0.0, 0.45);
+    /* Volumetric efficiency is fresh air drawn in, as a fraction of what the
+     * swept volume would hold at outside density. Everything about the
+     * trapped charge follows from that mass -- a half-filled cylinder has
+     * half the pressure in it, not just half the fuel. */
+    double m_air = clampd(in->ve, 0.05, 1.4) * p_int * (swept_cc * 1e-6) / (R_AIR * in->t_intake_k);
+
+    /* Burnt gas from last time still fills the clearance volume. It is hot,
+     * so there is much less of it by mass than by volume. */
+    const double t_res = 1000.0;                              /* K */
+    double m_res   = p_exh * (vc_cc * 1e-6) / (R_AIR * t_res);
+    double m_total = m_air + m_res;                           /* kg */
+    double f_res   = m_res / m_total;
     out->residual_fraction = f_res;
-
-    double t_ivc = in->t_intake_k * (1.0 - f_res) + 1050.0 * f_res;
-
-    double v_ivc_m3 = out->v[(int)IVC_DEG] * 1e-6;
-    double m_total = p_int * v_ivc_m3 / (R_AIR * t_ivc);     /* kg */
-    double m_air = m_total * (1.0 - f_res) * clampd(in->ve, 0.05, 1.4);
 
     /* Fuel mass. Lambda above 1 means less fuel than the air could burn. */
     double afr = f->stoich_afr * (in->lambda > 0.05 ? in->lambda : 0.05);
@@ -106,10 +109,24 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     out->trapped_mass_g = m_total * 1000.0;
     out->fuel_mass_mg   = m_fuel * 1e6;
 
+    /* The fresh charge picks up heat from the ports and valves on its way
+     * in, then mixes with the residual. */
+    double t_fresh = in->t_intake_k + 0.25 * (in->t_wall_k - in->t_intake_k);
+    double t_ivc = t_fresh * (1.0 - f_res) + t_res * f_res;
+
     /* Evaporating the fuel cools the charge. This is most of why methanol
-     * makes power: it takes three times the heat of petrol to vaporise. */
-    double dt_evap = (m_fuel * f->heat_of_vap_kj_kg * 1000.0) / (m_total * CP_AIR);
-    t_ivc -= clampd(dt_evap, 0.0, 120.0);
+     * makes power: it takes three times the heat of petrol to vaporise. A
+     * compression ignition engine injects at the end of compression, so its
+     * fuel is not there yet to cool anything. */
+    if (in->ignition == IGN_SPARK) {
+        double dt_evap = (m_fuel * f->heat_of_vap_kj_kg * 1000.0) / (m_total * CP_AIR);
+        t_ivc -= clampd(dt_evap, 0.0, 120.0);
+    }
+    if (t_ivc < 200.0) t_ivc = 200.0;
+
+    /* Pressure is whatever that much gas at that temperature exerts, so it
+     * agrees with the temperature the integration below starts from. */
+    double p_ivc = m_total * R_AIR * t_ivc / (out->v[(int)IVC_DEG] * 1e-6);
 
     /* ---- can this fuel be lit this way? ------------------------------- */
     double q_total = m_fuel * f->lhv_mj_kg * 1e6;    /* J if it all burns */
@@ -120,7 +137,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     /* Temperature at the end of compression, needed by both ignition modes. */
     double n_poly = 1.34;
     double t_comp = t_ivc * pow(out->compression_ratio, n_poly - 1.0);
-    double p_comp_bar = (p_int * pow(out->compression_ratio, n_poly)) / 1e5;
+    double p_comp_bar = (p_ivc * pow(out->compression_ratio, n_poly)) / 1e5;
 
     if (in->ignition == IGN_SPARK) {
         double ign = fuel_spark_ignitability(f, in->t_intake_k);
@@ -222,7 +239,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     const double dt_s = dtheta / (6.0 * (in->rpm > 1.0 ? in->rpm : 1.0));
     const int    span = (int)((720.0 - IVC_DEG + EVO_DEG) / dtheta);
 
-    double p = p_int;                                  /* Pa */
+    double p = p_ivc;                                  /* Pa */
     double t = t_ivc;
     double last_deg = -1.0;
 
@@ -236,9 +253,8 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
      * pressure trace -- the standard simplification for a single-zone model
      * that still wants a knock estimate. */
     const double gamma_unburned = 1.32;
-    const double p_ivc_pa = p_int;
-
     double knock_i = 0.0;
+    double knock_full = 0.0;                           /* never latched */
     bool   knocked_yet = false;
     out->octane_required = fuel_octane_required(out->compression_ratio, in->t_intake_k);
 
@@ -257,7 +273,14 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         double dq_burn = q_total * eff * (xb1 - xb0);
 
         /* heat lost to the walls (Woschni) */
+        /* The gas is stirred by the piston, and once the charge is alight by
+         * the flame as well, in proportion to how far combustion has pushed
+         * the pressure above what compression alone would have reached. */
+        double p_motored = p_ivc * pow(out->v[(int)IVC_DEG] * 1e-6 / v_m3, 1.33);
         double w_gas = 2.28 * sp;
+        if (p > p_motored)
+            w_gas += 3.24e-3 * (swept_cc / out->v[(int)IVC_DEG]) * t_ivc *
+                     (p - p_motored) / p_ivc;
         double h = 3.26 * pow(bore_m, -0.2) * pow(p / 1000.0, 0.8) *
                    pow(t, -0.55) * pow(w_gas, 0.8);
         double x_m = (v_m3 - vc_cc * 1e-6) / area_m2;
@@ -276,17 +299,21 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         /* Douaud and Eyzat knock integral: how close the unburnt end gas is
          * to going off before the flame gets to it. Once it first reaches
          * 1.0 the end gas has already autoignited, so there is no unburnt
-         * charge left for the correlation to describe -- latch there rather
-         * than let the integral run up into meaningless multiples. */
-        if (in->ignition == IGN_SPARK && ignited && !knocked_yet && xb1 < 0.98 && xb1 > 0.0) {
+         * charge left for the correlation to describe, so the reported
+         * integral latches there. knock_full carries on, because how far it
+         * would have gone says how much more octane was needed. */
+        if (in->ignition == IGN_SPARK && ignited && xb1 < 0.98 && xb1 > 0.0) {
             double p_atm = p / 101325.0;
             if (p_atm > 0.5) {
-                double t_unburned = t_ivc * pow(p / p_ivc_pa, (gamma_unburned - 1.0) / gamma_unburned);
+                double t_unburned = t_ivc * pow(p / p_ivc, (gamma_unburned - 1.0) / gamma_unburned);
                 if (t_unburned < 250.0) t_unburned = 250.0;
                 double tau_ms = 17.68 * pow(f->octane_ron / 100.0, 3.402) *
                                 pow(p_atm, -1.7) * exp(3800.0 / t_unburned);
-                knock_i += (dt_s * 1000.0) / tau_ms;
-                if (knock_i >= 1.0) { knocked_yet = true; out->knock_deg = theta; }
+                knock_full += (dt_s * 1000.0) / tau_ms;
+                if (!knocked_yet) {
+                    knock_i = knock_full;
+                    if (knock_i >= 1.0) { knocked_yet = true; out->knock_deg = theta; }
+                }
             }
         }
 
@@ -308,6 +335,12 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
 
     out->knock_integral = knock_i;   /* 1.0+ latched: onset already found and recorded */
 
+    /* The delay above goes with octane^3.402, so the octane that would bring
+     * the integral to exactly 1.0 can be read straight back out of it. Same
+     * numbers as the knock verdict, so the two can never disagree. */
+    if (knock_full > 0.0)
+        out->octane_required = f->octane_ron * pow(knock_full, 1.0 / 3.402);
+
     /* ---- the open part: blowdown, exhaust, intake ---------------------- */
     double p_evo = out->p[(int)EVO_DEG];
     for (int i = (int)EVO_DEG; i <= 360; i++) {
@@ -316,12 +349,20 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         out->t[i] = out->t[(int)EVO_DEG] * pow(out->p[i] / (p_evo > 1.0 ? p_evo : 1.0), 0.28);
         out->xb[i] = 1.0;
     }
+    /* Pressure the trapped charge has with the piston at the bottom. A badly
+     * filled cylinder spends the whole intake stroke pulling against a
+     * vacuum, which is where a throttled engine loses its efficiency. */
+    double p_bdc = m_total * R_AIR * t_ivc / (out->v[540] * 1e-6) / 1000.0;
     for (int i = 361; i < (int)IVC_DEG; i++) {
-        /* Drawing air through the inlet costs a little pressure, more as the
-         * engine spins faster. */
-        double loss = 3.0 * (in->rpm / 6000.0) * (in->rpm / 6000.0) * in->p_intake_kpa * 0.1;
-        out->p[i] = in->p_intake_kpa - loss;
-        out->t[i] = in->t_intake_k + 30.0;
+        /* Drawing air through the inlet costs a little more pressure as the
+         * engine spins faster. It has recovered by the time the piston stops
+         * at the bottom. */
+        double loss = 0.3 * (in->rpm / 6000.0) * (in->rpm / 6000.0);
+        double open = (i < 540) ? sin((double)(i - 360) * ENGINR_PI / 180.0) : 0.0;
+        double back = (i > 540) ? (double)(i - 540) / (IVC_DEG - 540.0) : 0.0;
+        out->p[i] = p_bdc * (1.0 - clampd(loss, 0.0, 0.8) * open)
+                  + (p_ivc / 1000.0 - p_bdc) * back;
+        out->t[i] = t_ivc;
         out->xb[i] = 0.0;
     }
     for (int i = 0; i < CYCLE_SAMPLES; i++) {
@@ -351,7 +392,7 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
         if (!ignited) snprintf(out->note, sizeof(out->note), "No combustion.");
         else if (knock_i >= 1.0)
             snprintf(out->note, sizeof(out->note),
-                     "Knocking: %s is %.0f RON but this %.1f:1 compression ratio needs about "
+                     "Knocking: %s is %.0f RON but at %.1f:1 compression this needs about "
                      "%.0f. The end gas is going off on its own at %.0f degrees.",
                      f->name, f->octane_ron, out->compression_ratio,
                      out->octane_required, out->knock_deg);

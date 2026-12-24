@@ -22,17 +22,20 @@ typedef struct ExhaustSynth {
     bool        ready;
     unsigned    sample_rate;
 
-    double prev_theta[ENGINE_MAX_CYL];
-    bool   have_prev[ENGINE_MAX_CYL];
+    /* The synth turns its own crank, one audio sample at a time. The one on
+     * screen only moves once a frame, which at 6000 rpm is most of a whole
+     * cycle: far too coarse to time a pulse by. */
+    double   crank_deg;           /* 0 .. 720 */
+    double   rpm;                 /* speed at the end of the last chunk */
+    bool     turning;
 
-    float  pulse_age_s[ENGINE_MAX_CYL];
-    bool   pulse_live[ENGINE_MAX_CYL];
+    /* Every pulse rings the same damped pipe note, kept as one rotating
+     * vector, so any number of them can overlap without being dropped. */
+    float    ring_re, ring_im;
+    float    hiss_energy;
+    float    gain;                /* eased, so muting does not click */
 
-    /* Telemetry of every arm event, independent of whether a real audio
-     * device is open -- what lets this be selftested headlessly, and a
-     * fair thing to show in a debug readout later besides. */
     unsigned fire_count[ENGINE_MAX_CYL];
-    double   last_fire_deg[ENGINE_MAX_CYL];
 
     unsigned rng;
     float    lp_state;      /* one-pole lowpass, stands in for muffler damping */
@@ -45,12 +48,14 @@ typedef struct ExhaustSynth {
 void exhaust_init(ExhaustSynth *ex);
 void exhaust_shutdown(ExhaustSynth *ex);
 
-/* Call once a frame -- even with no audio device open, since the
- * per-cylinder firing detection this drives is plain crank-angle math and
- * is exactly what selftest checks. `crank_angle_deg` is the same 0..720
- * absolute crank angle engine_apply_pose() was just given; `running` mutes
- * new pops (existing ones still ring out) instead of tearing the stream
- * down. */
+/* Fills `buf` with the next `frames` mono samples. Touches no audio device,
+ * so the self test can listen to it directly. `crank_angle_deg` is where the
+ * crank on screen is now; `running` false stops new pulses and lets the ones
+ * already in the pipe die away. */
+void exhaust_render(ExhaustSynth *ex, const EngineModel *em, double crank_angle_deg,
+                    double rpm, bool running, short *buf, int frames);
+
+/* Call once a frame: tops up the audio stream if it wants more. */
 void exhaust_update(ExhaustSynth *ex, const EngineModel *em,
                     double crank_angle_deg, double rpm, bool running);
 

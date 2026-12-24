@@ -34,13 +34,11 @@ bool csv_export_cycle(const AppState *app, const char *path)
             kin_solve(&cm->kin, (double)deg, app->cycle_in.rpm, &st);
 
             const PartInstance *rod  = &app->scene.parts[cm->rod_index];
-            const PartInstance *pist = &app->scene.parts[cm->piston_index];
             const PartDef *rod_def = part_inst_def(rod);
             double beam_w = part_inst_param_by_key(rod, "beam_w", 22.0f);
             double beam_t = part_inst_param_by_key(rod, "beam_t", 13.0f);
             double cross  = loads_rod_cross_section_mm2(beam_w, beam_t);
             double yield_mpa = material_info(rod_def->material)->yield_mpa;
-            double piston_mass = part_inst_mass(pist);
 
             /* Same theta this cylinder's own combustion pressure trace is
              * indexed by, so cyl_pressure_kpa above lines up with this
@@ -52,19 +50,15 @@ bool csv_export_cycle(const AppState *app, const char *path)
 
             RodLoadResult rl;
             loads_rod_instant(p_cyl_kpa, app->atmo_now.pressure_kpa, em->bore_mm,
-                              piston_mass, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
+                              cm->recip_mass_kg, st.accel_ms2, st.tilt_deg, cross, yield_mpa, &rl);
 
-            /* Turning-moment relationship: the rod's own axial force,
-             * resolved onto the tangent of the crank throw. The crank pin
-             * sits `stroke/2` from the crank centreline, and the angle
-             * between the rod's line of action and that tangent is the
-             * crank angle plus the rod's own tilt away from the cylinder
-             * axis -- this is the textbook crank-effort formula, just
-             * built from the rod force this sim already solves exactly
-             * rather than the small-angle approximation most books use. */
+            /* Crank effort: the push along the rod times its lever arm
+             * about the crank centre, r * sin(theta + beta), where beta is
+             * how far the rod leans. force_n is tension positive and
+             * tilt_deg is -beta, hence both minus signs. */
             double crank_radius_m = (em->stroke_mm * 0.5) * 0.001;
-            double lever_rad = (st.angle_deg + st.tilt_deg) * (ENGINR_PI / 180.0);
-            double torque_nm = rl.force_n * sin(lever_rad) * crank_radius_m;
+            double lever_rad = (st.angle_deg - st.tilt_deg) * (ENGINR_PI / 180.0);
+            double torque_nm = -rl.force_n * sin(lever_rad) * crank_radius_m;
 
             fprintf(f, ",%.3f,%.3f,%.3f,%.1f,%.2f,%.4f",
                    st.pos_mm, st.vel_ms, st.accel_g, rl.force_n, torque_nm, rl.stress_fraction);
@@ -72,6 +66,6 @@ bool csv_export_cycle(const AppState *app, const char *path)
         fprintf(f, "\n");
     }
 
-    fclose(f);
-    return true;
+    bool ok = !ferror(f);
+    return (fclose(f) == 0) && ok;
 }

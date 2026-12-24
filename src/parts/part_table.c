@@ -13,6 +13,7 @@
  */
 #include "parts/part_defs.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -88,9 +89,10 @@ float phase_preset_angle(int preset, int index, int count)
         case PHASE_PRESET_CROSSPLANE_V8: tbl = PHASE_V8_CROSS; n = 4; break;
         default: break;
     }
-    /* Fall back to even spacing when the preset does not cover this many
-     * throws, so the sliders never produce a nonsense crank. */
-    if (!tbl || index >= n) return 360.0f * (float)index / (float)count;
+    /* Even firing: one power stroke every 720/N degrees. Also the fallback
+     * when the preset is for a different number of throws, so the sliders
+     * never produce a nonsense crank. */
+    if (!tbl || count != n) return fmodf(720.0f * (float)index / (float)count, 360.0f);
     return tbl[index];
 }
 
@@ -400,7 +402,6 @@ static PartDef PART_TABLE[] = {
         P_I("Cylinders",    "cyl",       1,   8,   2,       "Number of bores."),
         P_F("Bore spacing", "spacing",  40, 220,  92, "mm", "Centre to centre along the crankshaft."),
         P_F("Deck height",  "deck",    100, 420, 220, "mm", "Crank centreline to deck face."),
-        P_F("Bank angle",   "bank",      0, 120,   0, "deg","0 is an inline engine; 90 makes a V."),
         P_F("Wall thickness","wall",     5,  30,  12, "mm", "Metal around each bore."),
         P_END
     },
@@ -425,16 +426,16 @@ static PartDef PART_TABLE[] = {
     },
     .prims = {
         { .kind = PRIM_BOX, .pos = { EC(0), EP(3, 0.22), EC(0) },
-          .size = { EKPP(46, 2, 1, 1.0), EP(3, 0.44), E2(34, 0, 1.0, 5, 2.0) },
+          .size = { EKPP(46, 2, 1, 1.0), EP(3, 0.44), E2(34, 0, 1.0, 4, 2.0) },
           .rot = { 0, 0, 0 }, .color = 0xA8AEB6, .repeat = R_ONCE },
         { .kind = PRIM_TUBE, .pos = { EC(0), EP(3, 0.72), EC(0) },
-          .size = { E2(0, 0, 0.5, 5, 1.0), EP(3, 0.56), EP(0, 0.5) }, .rot = { 0, 0, 0 }, .color = 0x9BA1A9,
+          .size = { E2(0, 0, 0.5, 4, 1.0), EP(3, 0.56), EP(0, 0.5) }, .rot = { 0, 0, 0 }, .color = 0x9BA1A9,
           .repeat = { 1, { EP(2, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
         { .kind = PRIM_BOX, .pos = { EC(0), EKP(-7, 3, 1), EC(0) },
-          .size = { EKPP(46, 2, 1, 1.0), EC(14), E2(24, 0, 1.0, 5, 2.0) },
+          .size = { EKPP(46, 2, 1, 1.0), EC(14), E2(24, 0, 1.0, 4, 2.0) },
           .rot = { 0, 0, 0 }, .color = 0xB4BAC2, .repeat = R_ONCE },
         { .kind = PRIM_BOX, .pos = { EC(0), EC(-60), EC(0) },
-          .size = { EKPP(46, 2, 1, 1.0), EC(70), E2(10, 0, 1.0, 5, 2.0) },
+          .size = { EKPP(46, 2, 1, 1.0), EC(70), E2(10, 0, 1.0, 4, 2.0) },
           .rot = { 0, 0, 0 }, .color = 0x969CA4, .repeat = R_ONCE },
         { .kind = PRIM_END }
     },

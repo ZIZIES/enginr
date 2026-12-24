@@ -78,7 +78,7 @@ void validity_check(const Scene *s, const EngineModel *m, double rpm, int igniti
     if (m->has_head && m->deck_clearance_mm < -0.05)
         add(out, VALID_ERROR,
             "The piston crown reaches %.2f mm past the deck at top dead centre: it will hit the head. "
-            "Raise the deck height, shorten the stroke or rod, or add more piston compression height.",
+            "Raise the deck height, or shorten the stroke, the rod or the piston's compression height.",
             -m->deck_clearance_mm);
 
     /* Fuel supply: something has to meter fuel into the charge. */

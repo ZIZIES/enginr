@@ -32,7 +32,8 @@ void atmosphere_compute(const AtmosphereState *in, AtmosphereResult *out)
     /* Magnus-Tetens saturation vapour pressure, kPa, T in Celsius. */
     double es = 0.61094 * exp(17.625 * in->temperature_c / (in->temperature_c + 243.04));
     double rh = in->relative_humidity_pct;
-    if (rh < 0.0) rh = 0.0; if (rh > 100.0) rh = 100.0;
+    if (rh < 0.0) rh = 0.0;
+    if (rh > 100.0) rh = 100.0;
     double e = es * (rh / 100.0);
     if (e > out->pressure_kpa * 0.9) e = out->pressure_kpa * 0.9;   /* cannot exceed the air itself */
     out->vapor_pressure_kpa = e;

@@ -23,6 +23,7 @@
 
 #include "raymath.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <math.h>
@@ -1403,7 +1404,7 @@ static void test_failure_triggers_on_overrev(void)
           "the failed rod is still the same scene part, not removed");
     check(app.scene.parts[rod_index].link.parent_uid == 0,
           "the failed rod's joint to the crank is actually severed");
-    check(app.fail_rod_index == rod_index, "the app records which part failed");
+    check(app.fail_rod_uid == rod_uid, "the app records which part failed");
 
     /* And it should actually move under its own free flight from here. */
     Vector3 before = app.scene.parts[rod_index].pos;
@@ -1431,11 +1432,8 @@ static void test_failure_triggers_on_overrev(void)
 
 typedef struct FireEvent { double deg; int cyl; } FireEvent;
 
-/* Sweeps two full 720 degree cycles at a fixed rpm and records every
- * cylinder-firing event exhaust_update() detects, in crank-degree order.
- * `ex.ready` is left false, so this never touches a real audio device --
- * the firing detector itself is plain crank-angle math and runs either
- * way, which is exactly what makes it fair to test headlessly. */
+/* Renders two full 720 degree cycles of sound, one sample at a time, and
+ * records every pulse in crank-degree order. No audio device is involved. */
 static int record_fire_events(const char *preset_id, double rpm, FireEvent *out, int max)
 {
     Scene s;
@@ -1445,15 +1443,17 @@ static int record_fire_events(const char *preset_id, double rpm, FireEvent *out,
     EngineModel em;
     engine_build(&s, &em);
 
-    ExhaustSynth ex;
+    static ExhaustSynth ex;
     memset(&ex, 0, sizeof(ex));
 
     unsigned prev_count[ENGINE_MAX_CYL];
     memset(prev_count, 0, sizeof(prev_count));
 
     int n = 0;
-    for (double deg = 0.0; deg <= 1440.0 && n < max; deg += 0.5) {
-        exhaust_update(&ex, &em, fmod(deg, 720.0), rpm, true);
+    double deg_per_sample = rpm * 6.0 / 44100.0;
+    for (double deg = deg_per_sample; deg <= 1440.0 && n < max; deg += deg_per_sample) {
+        short sample;
+        exhaust_render(&ex, &em, 0.0, rpm, true, &sample, 1);
         for (int c = 0; c < em.throw_count && n < max; c++) {
             if (ex.fire_count[c] != prev_count[c]) {
                 out[n].deg = deg;
@@ -1464,6 +1464,47 @@ static int record_fire_events(const char *preset_id, double rpm, FireEvent *out,
         }
     }
     return n;
+}
+
+/* Every power stroke has to be heard, however fast the engine turns and
+ * however few times a second the screen is drawn. */
+static void test_exhaust_never_drops_a_pulse(void)
+{
+    printf("exhaust: no pulses lost at high rpm\n");
+    Scene s;
+    scene_init(&s);
+    preset_build(&s, preset_index("inline4"));
+    EngineModel em;
+    engine_build(&s, &em);
+
+    static ExhaustSynth ex;
+    static short buf[2048];
+    const double speeds[] = { 900.0, 6000.0, 12000.0, 30000.0 };
+    for (int k = 0; k < 4; k++) {
+        memset(&ex, 0, sizeof(ex));
+        ex.master_volume = 0.7f;
+        double seconds = 0.0;
+        int loudest = 0;
+        while (seconds < 5.0) {
+            /* The crank on screen, as a 60 Hz display would leave it. */
+            double shown = fmod(floor(seconds * 60.0) / 60.0 * speeds[k] * 6.0, 720.0);
+            exhaust_render(&ex, &em, shown, speeds[k], true, buf, 2048);
+            for (int i = 0; i < 2048; i++) if (abs(buf[i]) > loudest) loudest = abs(buf[i]);
+            seconds += 2048.0 / 44100.0;
+        }
+        unsigned fired = 0;
+        for (int c = 0; c < 4; c++) fired += ex.fire_count[c];
+        double want = seconds * speeds[k] / 120.0 * 4.0;
+        check(fabs(fired - want) <= want * 0.03 + 2.0, "%.0f rpm: heard %u of %.0f power strokes",
+              speeds[k], fired, want);
+        check(loudest > 1000, "%.0f rpm: and it makes a sound", speeds[k]);
+    }
+
+    unsigned before = ex.fire_count[0];
+    for (int i = 0; i < 40; i++) exhaust_render(&ex, &em, 0.0, 30000.0, false, buf, 2048);
+    int tail = 0;
+    for (int i = 0; i < 2048; i++) if (abs(buf[i]) > tail) tail = abs(buf[i]);
+    check(ex.fire_count[0] == before && tail < 10, "a stopped engine goes quiet");
 }
 
 static void test_exhaust_fires_each_cylinder_once_per_cycle(void)
@@ -1515,6 +1556,375 @@ static int find_part(const Scene *s, const char *id)
         if (strcmp(part_inst_def(&s->parts[i])->id, id) == 0) return i;
     return -1;
 }
+
+/* -------------------------------------------------- against real engines */
+
+/* A cylinder can only fire with its piston at the top of the bore, whatever
+ * the crank looks like. */
+static void test_firing_happens_at_tdc(void)
+{
+    printf("firing order: every cylinder fires at top dead centre\n");
+    struct { int phasing, throws; double gap; const char *name; } cranks[] = {
+        { PHASE_PRESET_180_TWIN,      2,   0.0, "180 twin" },
+        { PHASE_PRESET_360_TWIN,      2, 360.0, "360 twin" },
+        { PHASE_PRESET_INLINE3,       3, 240.0, "inline 3" },
+        { PHASE_PRESET_INLINE4,       4, 180.0, "inline 4" },
+        { PHASE_PRESET_INLINE5,       5, 144.0, "inline 5" },
+        { PHASE_PRESET_INLINE6,       6, 120.0, "inline 6" },
+        { PHASE_PRESET_FLATPLANE_V8,  4, 180.0, "flat plane" },
+        { PHASE_PRESET_CROSSPLANE_V8, 4,   0.0, "cross plane" },
+        { PHASE_PRESET_EVEN,          1, 720.0, "even 1" },
+        { PHASE_PRESET_EVEN,          2, 360.0, "even 2" },
+        { PHASE_PRESET_EVEN,          3, 240.0, "even 3" },
+        { PHASE_PRESET_EVEN,          5, 144.0, "even 5" },
+        { PHASE_PRESET_EVEN,          7, 720.0 / 7.0, "even 7" },
+        { PHASE_PRESET_EVEN,          8,  90.0, "even 8" },
+        { PHASE_PRESET_INLINE4,       3, 240.0, "inline 4 table on 3 throws" },
+    };
+
+    for (int k = 0; k < (int)(sizeof(cranks) / sizeof(cranks[0])); k++) {
+        Scene s;
+        scene_init(&s);
+        int ci = scene_add(&s, part_def_index("crankshaft"), (Vector3){ 0, 20, 0 });
+        part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "throws"), (float)cranks[k].throws);
+        part_inst_set_param(&s.parts[ci], part_inst_param_index(&s.parts[ci], "phasing"), (float)cranks[k].phasing);
+        for (int t = 0; t < cranks[k].throws; t++) {
+            PartInstance rod;
+            part_inst_init(&rod, part_def_index("conrod"));
+            rod.pos = s.parts[ci].pos;
+            SnapResult sr = scene_find_snap(&s, &rod, -1, 1.0e6f);
+            sr.target_copy = t;
+            scene_link(&s, scene_add_instance(&s, &rod), &sr);
+        }
+        scene_resolve_links(&s);
+
+        EngineModel em;
+        engine_build(&s, &em);
+        check(em.cyl_count == cranks[k].throws, "%s: every throw got its rod (%d)", cranks[k].name, em.cyl_count);
+
+        double worst = 0.0;
+        for (int c = 0; c < em.throw_count; c++) {
+            SliderState st;
+            kin_solve(&em.cyl[c].kin, em.cyl[c].firing_deg, 0.0, &st);
+            if (st.pos_mm > worst) worst = st.pos_mm;
+        }
+        check(worst < 0.01, "%s: pistons are at the top when they fire (worst %.2f mm down)",
+              cranks[k].name, worst);
+
+        if (cranks[k].gap <= 0.0) continue;      /* these really are uneven */
+        int order[ENGINE_MAX_CYL];
+        double at[ENGINE_MAX_CYL], off = 0.0;
+        int n = engine_firing_order(&em, order, at, ENGINE_MAX_CYL);
+        for (int i = 0; i < n; i++) {
+            double gap = (i + 1 < n) ? at[i + 1] - at[i] : at[0] + 720.0 - at[n - 1];
+            if (fabs(gap - cranks[k].gap) > off) off = fabs(gap - cranks[k].gap);
+        }
+        check(off < 0.01, "%s: fires evenly, every %.1f degrees", cranks[k].name, cranks[k].gap);
+    }
+}
+
+/* Volumetric efficiency is a statement about how much air got in, and
+ * everything downstream has to notice. */
+static void test_filling_sets_pressure(void)
+{
+    printf("cylinder filling\n");
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    CycleResult part, full;
+    ci.ve = 0.4; cycle_run(&ci, &part);
+    ci.ve = 0.8; cycle_run(&ci, &full);
+
+    /* 82 x 78 mm at 101.325 kPa and 20 C holds 0.4960 g of air. */
+    double air_mg = full.fuel_mass_mg * fuel_at(ci.fuel)->stoich_afr;
+    check_near((float)air_mg, 0.8f * 496.0f, 4.0f, "80% filling traps 80% of the swept volume's air (mg)");
+    check_near((float)(full.fuel_mass_mg / part.fuel_mass_mg), 2.0f, 0.01f, "twice the air takes twice the fuel");
+    check(full.p[719] > part.p[719] * 1.6, "a fuller cylinder compresses to more pressure (%.1f vs %.1f bar)",
+          full.p[719] / 100.0, part.p[719] / 100.0);
+    check(part.pmep_kpa < full.pmep_kpa - 20.0, "a throttled engine works harder to breathe (%.0f vs %.0f kPa)",
+          part.pmep_kpa, full.pmep_kpa);
+
+    /* What a healthy naturally aspirated petrol engine really manages. */
+    base_cycle_inputs(&ci);
+    CycleResult cy;
+    PerfResult pf;
+    cycle_run(&ci, &cy);
+    perf_compute(&cy, &ci, 4, 1.0, &pf);
+    check(pf.bmep_kpa > 800.0 && pf.bmep_kpa < 1250.0, "BMEP is 8 to 12.5 bar (%.1f)", pf.bmep_kpa / 100.0);
+    check(pf.bsfc_g_kwh > 220.0 && pf.bsfc_g_kwh < 300.0, "BSFC is 220 to 300 g/kWh (%.0f)", pf.bsfc_g_kwh);
+    double wall = cy.wall_heat_j / (cy.fuel_mass_mg * 1e-6 * fuel_at(ci.fuel)->lhv_mj_kg * 1e6);
+    check(wall > 0.10 && wall < 0.35, "10 to 35%% of the fuel's heat goes into the walls (%.0f%%)", wall * 100.0);
+}
+
+static void test_evaporation_cools_the_charge(void)
+{
+    printf("charge cooling\n");
+    CycleInputs ci;
+    base_cycle_inputs(&ci);
+    CycleResult gas, meth, inj;
+    cycle_run(&ci, &gas);
+    ci.fuel = fuel_index("methanol");
+    cycle_run(&ci, &meth);
+    check(meth.t[600] < gas.t[600] - 40.0, "methanol's charge stays cooler through compression (%.0f vs %.0f K)",
+          meth.t[600], gas.t[600]);
+
+    /* A diesel's fuel is not in there during compression. */
+    base_cycle_inputs(&ci);
+    ci.ignition = IGN_COMPRESSION;
+    cycle_run(&ci, &inj);
+    check(inj.t[600] > gas.t[600] + 5.0, "injected fuel cannot cool compression it was not there for");
+}
+
+static void test_knock_verdict_agrees_with_octane(void)
+{
+    printf("knock verdict\n");
+    int wrong = 0, knocked = 0, clean = 0;
+    for (double cc = 25.0; cc <= 80.0; cc += 5.0) {
+        for (double rpm = 1000.0; rpm <= 7000.0; rpm += 1500.0) {
+            CycleInputs ci;
+            base_cycle_inputs(&ci);
+            ci.clearance_cc = cc;
+            ci.rpm = rpm;
+            CycleResult cy;
+            cycle_run(&ci, &cy);
+            bool knock = cy.knock_integral >= 1.0;
+            if (knock) knocked++; else clean++;
+            if (knock != (cy.octane_required >= fuel_at(ci.fuel)->octane_ron - 1e-6)) wrong++;
+        }
+    }
+    check(knocked > 0 && clean > 0, "the sweep covers both (%d knocking, %d clean)", knocked, clean);
+    check(wrong == 0, "it knocks exactly when it needs more octane than the fuel has (%d disagree)", wrong);
+}
+
+/* The crank effort in the CSV and the IMEP come from the same pressure trace
+ * by two separate routes, so their averages have to meet. */
+static void test_csv_torque_matches_indicated(void)
+{
+    printf("CSV torque\n");
+    const char *ids[] = { "single", "inline4" };
+    for (int k = 0; k < 2; k++) {
+        static AppState app;
+        setup_headless_app(&app, ids[k]);
+        app.rpm = 3000.0f;
+        app_update_combustion(&app);
+
+        const char *path = "/tmp/enginr_selftest_new.csv";
+        check(csv_export_cycle(&app, path), "%s: the CSV is written", ids[k]);
+        FILE *f = fopen(path, "rb");
+        static char line[8192];
+        double sum = 0.0;
+        int rows = 0;
+        if (f && fgets(line, sizeof(line), f)) {
+            while (rows < 720 && fgets(line, sizeof(line), f)) {
+                int col = 0;
+                for (char *t = line; t; t = strchr(t, ',') ? strchr(t, ',') + 1 : NULL, col++)
+                    if (col >= 4 && (col - 4) % 6 == 4) sum += atof(t);
+                rows++;
+            }
+        }
+        if (f) fclose(f);
+        remove(path);
+        check(rows == 720, "%s: one row per degree", ids[k]);
+        /* Gas pressure also pushes on the crankcase side, but that cancels
+         * over a cycle, as does the piston's inertia. */
+        check_near((float)(sum / 720.0), (float)app.perf.indicated_torque_nm,
+                   (float)(app.perf.indicated_torque_nm * 0.02), ids[k]);
+    }
+}
+
+static void test_overheating_seizes(void)
+{
+    printf("overheating\n");
+    static AppState app;
+    for (int i = 0; i < preset_count(); i++) {
+        setup_headless_app(&app, preset_at(i)->id);
+        app.rpm = 6000.0f;
+        double hottest = 0.0;
+        for (int t = 0; t < 4 * 1800; t++) {
+            if (t % 8 == 0) app_update_combustion(&app);
+            app_update_thermal(&app, 0.25f);
+            if (app.block_temp_c > hottest) hottest = app.block_temp_c;
+        }
+        check(!app.seized && hottest > 80.0 && hottest < 110.0,
+              "%s holds a normal temperature at 6000 rpm for half an hour (%.0f C)", preset_at(i)->id, hottest);
+    }
+
+    /* The same engine with its radiator taken off. */
+    setup_headless_app(&app, "inline4");
+    scene_remove(&app.scene, find_part(&app.scene, "radiator"));
+    engine_build(&app.scene, &app.engine);
+    app.rpm = 6000.0f;
+    int t = 0;
+    for (; t < 4 * 3600 && !app.seized; t++) {
+        if (t % 8 == 0) app_update_combustion(&app);
+        app_update_thermal(&app, 0.25f);
+    }
+    check(app.seized && t > 4 * 30, "without a radiator it seizes, but not instantly (%.0f s)", t * 0.25);
+    check(app.sim_state == SIM_PAUSED, "seizing stops the engine");
+    app_sim_run(&app);
+    check(app.sim_state != SIM_RUNNING, "a seized engine will not run");
+    app_sim_reset(&app);
+    app_sim_run(&app);
+    check(app.sim_state == SIM_RUNNING, "it runs again after a reset");
+}
+
+static void break_a_rod(AppState *app, const char *preset)
+{
+    setup_headless_app(app, preset);
+    undo_init(&app->undo);
+    undo_reset(&app->undo, &app->scene);
+    app_mark_saved(app);
+    app->rpm = 30000.0f;
+    app->crank_angle = 100.0;
+    app->swept_deg = 720.0;
+    app_update_combustion(app);
+    app_update_loads(app);
+    engine_build(&app->scene, &app->engine);
+}
+
+static int loose_rods(const Scene *s)
+{
+    int n = 0;
+    for (int i = 0; i < s->count; i++)
+        if (s->parts[i].def == part_def_index("conrod") && s->parts[i].link.parent_uid == 0) n++;
+    return n;
+}
+
+static void test_failure_is_contained(void)
+{
+    printf("failure: nothing else gets broken\n");
+    static AppState app;
+
+    break_a_rod(&app, "inline4");
+    check(app.failed, "one 720 degree frame is enough to catch an over-rev");
+    check(loose_rods(&app.scene) == 1, "exactly one rod lets go");
+    check(!app_has_unsaved_work(&app), "a rod breaking does not count as an edit");
+    app_sim_run(&app);
+    check(app.sim_state != SIM_RUNNING, "it will not run with a broken rod");
+    app_sim_step(&app);
+    check(!app.step_request, "or step");
+
+    /* Deleting a part shuffles every index after it. */
+    unsigned rod = app.fail_rod_uid;
+    scene_select_only(&app.scene, find_part(&app.scene, "cylinder_block"));
+    app_delete_selection(&app);
+    check(loose_rods(&app.undo.states[app.undo.cursor]) == 0, "undo history records the engine in one piece");
+    PartLink pistons_before[4], pistons_after[4];
+    int n = 0;
+    for (int i = 0; i < app.scene.count && n < 4; i++)
+        if (app.scene.parts[i].def == part_def_index("piston")) pistons_before[n++] = app.scene.parts[i].link;
+    app_sim_reset(&app);
+    n = 0;
+    for (int i = 0; i < app.scene.count && n < 4; i++)
+        if (app.scene.parts[i].def == part_def_index("piston")) pistons_after[n++] = app.scene.parts[i].link;
+    int ri = scene_index_of_uid(&app.scene, rod);
+    check(ri >= 0 && app.scene.parts[ri].link.parent_uid != 0, "the right rod is repaired after a delete");
+    check(n == 4 && memcmp(pistons_before, pistons_after, sizeof(pistons_before)) == 0,
+          "and no piston is given its joint by mistake");
+    undo_free(&app.undo);
+
+    break_a_rod(&app, "inline4");
+    scene_select_only(&app.scene, find_part(&app.scene, "radiator"));
+    app_delete_selection(&app);
+    app_undo(&app);
+    check(!app.failed && loose_rods(&app.scene) == 0, "undoing while broken leaves a whole engine");
+    undo_free(&app.undo);
+
+    break_a_rod(&app, "inline4");
+    scene_remove(&app.scene, scene_index_of_uid(&app.scene, app.fail_rod_uid));
+    int count = app.scene.count;
+    app_advance_failure(&app, 1.0f / 60.0f);
+    app_sim_reset(&app);
+    check(!app.failed && app.scene.count == count && loose_rods(&app.scene) == 0,
+          "resetting after deleting the broken rod is harmless");
+    undo_free(&app.undo);
+}
+
+static void test_duplicate_keeps_its_own_joints(void)
+{
+    printf("duplicating joined parts\n");
+    static Scene s;
+    scene_init(&s);
+    preset_build(&s, preset_index("single"));
+    int rod = find_part(&s, "conrod"), pist = find_part(&s, "piston");
+
+    scene_select_only(&s, pist);
+    int n = s.count;
+    scene_duplicate_selected(&s);
+    scene_resolve_links(&s);
+    check(s.count == n + 1 && s.parts[n].link.parent_uid == 0, "a copied piston comes out loose");
+    check(Vector3Distance(s.parts[n].pos, s.parts[pist].pos) > 3.0f, "and beside the original, not inside it");
+
+    scene_select_only(&s, rod);
+    scene_select_toggle(&s, pist);
+    n = s.count;
+    scene_duplicate_selected(&s);
+    scene_resolve_links(&s);
+    int new_rod = -1, new_pist = -1;
+    for (int i = n; i < s.count; i++) {
+        if (s.parts[i].def == s.parts[rod].def)  new_rod  = i;
+        if (s.parts[i].def == s.parts[pist].def) new_pist = i;
+    }
+    check(new_rod >= 0 && new_pist >= 0 && s.parts[new_pist].link.parent_uid == s.parts[new_rod].uid,
+          "a rod and piston copied together stay joined to each other");
+    check(new_rod >= 0 && s.parts[new_rod].link.parent_uid == 0, "but not to the crank the originals are on");
+}
+
+static void test_unsaved_work(void)
+{
+    printf("unsaved work\n");
+    static AppState app;
+    const char *path = "/tmp/enginr_selftest_new.json";
+    remove(path);
+    setup_headless_app(&app, "single");
+    undo_init(&app.undo);
+    undo_reset(&app.undo, &app.scene);
+    app_mark_saved(&app);
+
+    check(!app_has_unsaved_work(&app), "an untouched preset has nothing to lose");
+    app_request_discard(&app, DISCARD_QUIT, 0);
+    check(app.should_quit, "so quitting just quits");
+    app.should_quit = false;
+
+    app_place_part(&app, part_def_index("piston"), (Vector3){ 50, 0, 0 });
+    app_request_discard(&app, DISCARD_QUIT, 0);
+    check(!app.should_quit && app.show_discard_modal, "after an edit it asks first");
+    app_discard_cancel(&app);
+    check(!app.should_quit && app_has_unsaved_work(&app), "cancelling changes nothing");
+
+    app_request_discard(&app, DISCARD_QUIT, 0);
+    app_discard_save(&app);
+    check(app.file_dialog.open && !app.should_quit, "saving something new asks where first");
+    app.file_dialog.open = false;
+    app_handle_file_dialog_result(&app, path);
+    check(app.should_quit && !app_has_unsaved_work(&app), "then quits once it is safely written");
+    app.should_quit = false;
+
+    app.lambda = 0.9f;
+    check(app_has_unsaved_work(&app), "changing the mixture of a saved project counts");
+    app_save_project(&app);
+    check(!app_has_unsaved_work(&app), "until it is saved");
+
+    /* Undo must not forget, or change, which file is open. */
+    app_undo(&app);
+    check(strcmp(app.scene.path, path) == 0, "undo keeps the file it is saving to");
+    check(app_has_unsaved_work(&app), "undoing past a save is a change");
+
+    /* A save that cannot be written must not be followed by the quit. */
+    snprintf(app.scene.path, sizeof(app.scene.path), "no_such_folder_here/x.json");
+    app_request_discard(&app, DISCARD_QUIT, 0);
+    app_discard_save(&app);
+    check(!app.should_quit && app_has_unsaved_work(&app) && app.show_error_modal,
+          "a failed save stops the quit and says so");
+
+    int count = app.scene.count;
+    check(project_load(&app, path) && app.scene.count == count + 1, "the saved file still opens");
+    app_new_project(&app);
+    check(app.scene.count == 0 && app.scene.path[0] == '\0' && !app_has_unsaved_work(&app),
+          "a new project starts clean and unnamed");
+    remove(path);
+    undo_free(&app.undo);
+}
+
 
 /* The joints can all be intact and the engine still be nonsense to look at,
  * so check where the parts actually ended up. */
@@ -2074,6 +2484,16 @@ int selftest_run(void)
     test_rod_loads();
     test_failure_does_not_trigger_normally();
     test_failure_triggers_on_overrev();
+    test_firing_happens_at_tdc();
+    test_filling_sets_pressure();
+    test_evaporation_cools_the_charge();
+    test_knock_verdict_agrees_with_octane();
+    test_csv_torque_matches_indicated();
+    test_overheating_seizes();
+    test_failure_is_contained();
+    test_duplicate_keeps_its_own_joints();
+    test_unsaved_work();
+    test_exhaust_never_drops_a_pulse();
     test_exhaust_fires_each_cylinder_once_per_cycle();
     test_exhaust_180_vs_360_twin_rhythm_differs();
     test_preset_layout();

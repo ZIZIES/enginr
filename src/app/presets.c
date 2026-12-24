@@ -95,6 +95,7 @@ typedef struct Spec {
     int   phasing;
     float pin_dia, main_dia;
     float flywheel_dia;
+    float rad_w, rad_h;      /* radiator core, mm */
 } Spec;
 
 static Spec g_spec;
@@ -247,6 +248,22 @@ static bool build_from_spec(Scene *s, const Spec *spec, const char *name)
         s->parts[tank].pos.z += engine_box.min.z - gap_cm - rail_box.max.z;
     }
 
+    /* A radiator, standing across the nose of the engine with its face to
+     * the wind. Not plumbed in, for the same reason as the injectors: a hose
+     * is a fixed shape with a plug on each end, so it cannot reach from one
+     * fixed socket to another. */
+    int rad = scene_add(s, part_def_index("radiator"), (Vector3){ 0, 0, 0 });
+    if (rad >= 0) {
+        PartInstance *r = &s->parts[rad];
+        set_param(r, "width",  g_spec.rad_w);
+        set_param(r, "height", g_spec.rad_h);
+        r->rot.y = 90.0f;
+        BoundingBox rb = part_inst_bounds(r);
+        r->pos.x = engine_box.min.x - 8.0f - rb.max.x;
+        r->pos.y = s->parts[block].pos.y + g_spec.deck * MM_TO_WORLD * 0.5f;
+        r->pos.z = 0.0f;
+    }
+
     scene_resolve_links(s);
     scene_select_none(s);
     s->dirty = false;
@@ -262,28 +279,32 @@ bool preset_build(Scene *s, int index)
         Spec spec = { .bore = 92.0f, .stroke = 75.0f, .rod = 145.0f, .spacing = 110.0f,
                       .deck = 250.0f, .chamber_cc = 52.0f, .cylinders = 1,
                       .phasing = PHASE_PRESET_EVEN, .pin_dia = 40.0f, .main_dia = 48.0f,
-                      .flywheel_dia = 300.0f };
+                      .flywheel_dia = 300.0f,
+                      .rad_w = 260.0f, .rad_h = 220.0f };
         return build_from_spec(s, &spec, p->name);
     }
     if (strcmp(p->id, "inline2_180") == 0) {
         Spec spec = { .bore = 74.0f, .stroke = 65.0f, .rod = 120.0f, .spacing = 92.0f,
                       .deck = 215.0f, .chamber_cc = 32.0f, .cylinders = 2,
                       .phasing = PHASE_PRESET_180_TWIN, .pin_dia = 36.0f, .main_dia = 44.0f,
-                      .flywheel_dia = 250.0f };
+                      .flywheel_dia = 250.0f,
+                      .rad_w = 260.0f, .rad_h = 220.0f };
         return build_from_spec(s, &spec, p->name);
     }
     if (strcmp(p->id, "inline2_360") == 0) {
         Spec spec = { .bore = 74.0f, .stroke = 65.0f, .rod = 120.0f, .spacing = 92.0f,
                       .deck = 215.0f, .chamber_cc = 32.0f, .cylinders = 2,
                       .phasing = PHASE_PRESET_360_TWIN, .pin_dia = 36.0f, .main_dia = 44.0f,
-                      .flywheel_dia = 250.0f };
+                      .flywheel_dia = 250.0f,
+                      .rad_w = 260.0f, .rad_h = 220.0f };
         return build_from_spec(s, &spec, p->name);
     }
     if (strcmp(p->id, "inline4") == 0) {
         Spec spec = { .bore = 82.0f, .stroke = 78.0f, .rod = 137.0f, .spacing = 96.0f,
                       .deck = 232.0f, .chamber_cc = 44.0f, .cylinders = 4,
                       .phasing = PHASE_PRESET_INLINE4, .pin_dia = 45.0f, .main_dia = 52.0f,
-                      .flywheel_dia = 280.0f };
+                      .flywheel_dia = 280.0f,
+                      .rad_w = 460.0f, .rad_h = 340.0f };
         return build_from_spec(s, &spec, p->name);
     }
     return false;

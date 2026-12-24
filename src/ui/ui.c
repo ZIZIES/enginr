@@ -117,11 +117,11 @@ static void draw_menu_bar(AppState *app)
     if (!igBeginMainMenuBar()) return;
 
     if (igBeginMenu("File", true)) {
-        if (igMenuItem_Bool("New Project", MOD "+N", false, true)) app_new_project(app);
+        if (igMenuItem_Bool("New Project", MOD "+N", false, true)) app_request_discard(app, DISCARD_NEW, 0);
         if (igBeginMenu("New from Preset", true)) {
             for (int i = 0; i < preset_count(); i++) {
                 const EnginePreset *pr = preset_at(i);
-                if (igMenuItem_Bool(pr->name, NULL, false, true)) app_load_preset(app, i);
+                if (igMenuItem_Bool(pr->name, NULL, false, true)) app_request_discard(app, DISCARD_PRESET, i);
                 if (igIsItemHovered(0)) {
                     if (igBeginTooltip()) {
                         igPushTextWrapPos(340.0f);
@@ -133,7 +133,7 @@ static void draw_menu_bar(AppState *app)
             }
             igEndMenu();
         }
-        if (igMenuItem_Bool("Open Project...", MOD "+O", false, true)) app_open_project_dialog(app);
+        if (igMenuItem_Bool("Open Project...", MOD "+O", false, true)) app_request_discard(app, DISCARD_OPEN, 0);
         igSeparator();
         if (igMenuItem_Bool("Save", MOD "+S", false, true)) app_save_project(app);
         if (igMenuItem_Bool("Save As...", MOD "+Shift+S", false, true)) app_save_project_as_dialog(app);
@@ -158,7 +158,7 @@ static void draw_menu_bar(AppState *app)
             app_export_csv_dialog(app);
         if (igIsItemHovered(0)) igSetTooltip0("Pressure, torque and piston motion vs crank angle, one row per degree.");
         igSeparator();
-        if (igMenuItem_Bool("Exit", MOD "+Q", false, true)) app->should_quit = true;
+        if (igMenuItem_Bool("Exit", MOD "+Q", false, true)) app_request_discard(app, DISCARD_QUIT, 0);
         igEndMenu();
     }
 
@@ -756,6 +756,8 @@ static void panel_environment(AppState *app)
 
         if (app->hydrolocked)
             igTextColored(ivrgb(THEME_RED), "%s", "HYDROLOCKED -- reset the simulation to clear it.");
+        else if (app->seized)
+            igTextColored(ivrgb(THEME_RED), "%s", "SEIZED -- reset the simulation to repair it.");
         else if (app->water_ingested > 0.05)
             igTextColored(ivrgb(THEME_YELLOW), "Water ingestion risk: %.0f%%", app->water_ingested * 100.0);
 
@@ -1236,8 +1238,15 @@ static void panel_sim_output(AppState *app)
                     count++;
                 }
 
-                if (app->block_temp_c > 130.0) {
-                    igTextColored(ivrgb(THEME_RED), "Overheating: block is at %.0f C.", app->block_temp_c);
+                if (app->seized) {
+                    igTextColored(ivrgb(THEME_RED), "%s",
+                                  "Seized: it got so hot that the oil film failed and the pistons stuck in "
+                                  "their bores. Reset the simulation to repair it, then fit a bigger radiator "
+                                  "or work it less hard.");
+                    count++;
+                } else if (app->block_temp_c > THERMAL_OVERHEAT_C) {
+                    igTextColored(ivrgb(THEME_RED), "Overheating: block is at %.0f C and seizes at %.0f C.",
+                                  app->block_temp_c, THERMAL_SEIZE_C);
                     count++;
                 }
 
@@ -1361,8 +1370,45 @@ static void draw_file_dialog(AppState *app)
 {
     if (!app->file_dialog.open) return;
     char path[1024];
-    if (file_dialog_draw(&app->file_dialog, path, sizeof(path)))
+    if (file_dialog_draw(&app->file_dialog, path, sizeof(path))) {
         app_handle_file_dialog_result(app, path);
+    } else if (!app->file_dialog.open) {
+        /* Backed out of the dialog, so whatever was waiting on it is off too. */
+        app->file_dialog_action = FILE_ACTION_NONE;
+        app_discard_cancel(app);
+    }
+}
+
+static void draw_discard_modal(AppState *app)
+{
+    const char *title = "Unsaved Changes";
+    if (app->show_discard_modal) {
+        igOpenPopup_Str(title, 0);
+        app->show_discard_modal = false;
+    }
+    ImGuiViewport *vp = igGetMainViewport();
+    igSetNextWindowPos(iv2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f),
+                       ImGuiCond_Appearing, iv2(0.5f, 0.5f));
+    if (igBeginPopupModal(title, NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+        igText("Save your changes to \"%s\" first?", app->scene.name);
+        igTextDisabled0("They will be lost otherwise.");
+        igSpacing();
+        if (igButton("Save", iv2(120.0f, 0.0f))) {
+            igCloseCurrentPopup();
+            app_discard_save(app);
+        }
+        igSameLine(0.0f, 8.0f);
+        if (igButton("Don't Save", iv2(120.0f, 0.0f))) {
+            igCloseCurrentPopup();
+            app_discard_proceed(app);
+        }
+        igSameLine(0.0f, 8.0f);
+        if (igButton("Cancel", iv2(120.0f, 0.0f))) {
+            igCloseCurrentPopup();
+            app_discard_cancel(app);
+        }
+        igEndPopup();
+    }
 }
 
 static void draw_case_gen_modal(AppState *app)
@@ -1454,6 +1500,7 @@ void ui_draw(AppState *app)
     panel_sim_output(app);
     panel_help(app);
     draw_about(app);
+    draw_discard_modal(app);
     draw_error_modal(app);
     draw_file_dialog(app);
     draw_case_gen_modal(app);

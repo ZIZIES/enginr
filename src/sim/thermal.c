@@ -24,7 +24,14 @@ void thermal_step(double *block_temp_c, const ThermalInputs *in, ThermalResult *
                           + (double)in->weather.snow_intensity * 60.0;
 
     double h_block = 10.0 + weather_boost;
-    double h_radiator = 1200.0 + weather_boost * 4.0;
+    /* Per square metre of radiator *face*: the fins behind it hold many
+     * times that area, which is why the number is so large. */
+    double h_radiator = 4500.0 + weather_boost * 4.0;
+
+    /* The thermostat keeps coolant out of the radiator until the engine is
+     * warm, or a big radiator would never let it warm up at all. Even shut
+     * it bleeds a little. */
+    h_radiator *= clampd((T - 82.0) / (95.0 - 82.0), 0.03, 1.0);
 
     const double block_area = 0.35;      /* bare block and head, always present */
     double heat_out = h_block * block_area * (T - in->ambient_temp_c)

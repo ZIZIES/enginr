@@ -16,6 +16,12 @@
 
 #include "enginr.h"
 
+/* Where heat stops being a number and starts being a problem. Above the
+ * first the coolant is boiling. By the second the oil film is gone and the
+ * pistons have grown tight in their bores: the engine seizes. */
+#define THERMAL_OVERHEAT_C 130.0
+#define THERMAL_SEIZE_C    220.0
+
 typedef struct WeatherState {
     float sun_intensity;    /* 0..1: none to full midday sun on dark metal   */
     float rain_intensity;   /* 0..1: none to a downpour                      */

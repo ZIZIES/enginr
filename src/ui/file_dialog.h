@@ -35,6 +35,7 @@ typedef struct FileDialogState {
     char           dir[1024];
     char           filename[FILE_DIALOG_NAME_LEN];
     char           error[192];
+    char           replace_name[FILE_DIALOG_NAME_LEN];  /* being asked about, "" if not */
 
     FileDialogEntry entries[FILE_DIALOG_MAX_ENTRIES];
     int             entry_count;

@@ -95,12 +95,23 @@ bool project_save(const AppState *app, const char *path)
     cJSON_Delete(root);
     if (!txt) return false;
 
-    FILE *f = fopen(path, "wb");
+    /* Write beside the real file and swap it in only once every byte is down,
+     * so a full disk or a crash cannot eat the last good save. */
+    char tmp[1100];
+    int len = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (len < 0 || len >= (int)sizeof(tmp)) { free(txt); return false; }
+
+    FILE *f = fopen(tmp, "wb");
     if (!f) { free(txt); return false; }
-    fputs(txt, f);
-    fclose(f);
+    bool ok = fputs(txt, f) >= 0;
+    if (fclose(f) != 0) ok = false;
     free(txt);
-    return true;
+#if defined(_WIN32)
+    if (ok) remove(path);              /* rename() will not replace a file there */
+#endif
+    if (ok && rename(tmp, path) != 0) ok = false;
+    if (!ok) remove(tmp);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ load */
@@ -189,6 +200,9 @@ bool project_load(AppState *app, const char *path)
     const char *magic = jstr(root, "magic", NULL);
     if (!magic || strcmp(magic, PROJECT_MAGIC) != 0) { cJSON_Delete(root); return false; }
 
+    /* A file from a newer version may mean things this one would misread. */
+    if (jnum(root, "version", 1) > PROJECT_VERSION) { cJSON_Delete(root); return false; }
+
     const cJSON *jparts = cJSON_GetObjectItemCaseSensitive(root, "parts");
     if (!cJSON_IsArray(jparts)) { cJSON_Delete(root); return false; }
     int n = cJSON_GetArraySize(jparts);
@@ -228,8 +242,8 @@ bool project_load(AppState *app, const char *path)
     scene_resolve_links(&work);
 
     /* Everything parsed: now it is safe to commit into the real app. */
+    app_clear_failure(app);     /* the broken rod belongs to the old scene */
     app->scene = work;
-    app->scene.dirty = false;
     snprintf(app->scene.path, sizeof(app->scene.path), "%s", path);
 
     int fi = fuel_index(jstr(root, "fuel", "gasoline"));
@@ -257,5 +271,6 @@ bool project_load(AppState *app, const char *path)
     }
 
     cJSON_Delete(root);
+    app_mark_saved(app);
     return true;
 }

@@ -2,12 +2,12 @@
  *
  * A piston is pushed by cylinder pressure and dragged around by its own
  * inertia; the connecting rod is what carries the difference back to the
- * crank. Near top dead centre just after the spark, gas pressure and the
- * piston's own inertia both pull the same way and the rod sees its worst
- * tension or compression of the whole cycle -- this is the load that
- * actually snaps a rod on a badly over-revved or badly detonating engine,
- * which is exactly why the stress overlay and the failure check both read
- * straight off this number instead of a separate guess.
+ * crank. At top dead centre on the power stroke the two work against each
+ * other: gas pushes the piston down while its inertia tries to carry it on
+ * up. At top dead centre on the exhaust stroke there is no gas pressure to
+ * help, so the rod has to drag the piston to a stop on its own. That pull is
+ * what snaps a rod on an over-revved engine, and it grows with the square
+ * of rpm. The stress overlay and the failure check both read this number.
  *
  * No UI, no scene: everything here is plain numbers already available from
  * sim/kinematics.c, sim/cycle.c and the part catalogue.

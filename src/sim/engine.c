@@ -22,6 +22,62 @@ static int find_first_of(const Scene *s, const char *id)
     return -1;
 }
 
+/* Works out when each cylinder fires, in crank degrees over the 720 degree
+ * cycle.
+ *
+ * A throw set `phase` degrees round the crank points straight up once the
+ * crank has turned the *remaining* 360 - phase degrees, so that is where its
+ * piston reaches top dead centre. It gets there twice per cycle and fires on
+ * one of the two. Which one is the camshaft's choice, and real cams are
+ * ground to spread the power strokes out as evenly as the crank allows, so
+ * try every combination and keep the most even. */
+static void assign_firing(EngineModel *m)
+{
+    int    idx[ENGINE_MAX_CYL];
+    double tdc[ENGINE_MAX_CYL];
+    int    n = 0;
+
+    for (int c = 0; c < m->throw_count; c++) {
+        m->cyl[c].firing_deg = -1.0;
+        if (m->cyl[c].rod_index < 0) continue;
+        double t = fmod(360.0 - m->cyl[c].kin.phase_deg, 360.0);
+        if (t < 0.0) t += 360.0;
+        idx[n] = c;
+        tdc[n] = t;
+        n++;
+    }
+    if (n == 0) return;
+
+    /* The first cylinder stays on the first turn: moving everything by a
+     * whole turn changes nothing. The catalogue tops out at 8 throws, which
+     * is 128 combinations. */
+    int      free_bits = (n - 1 < 10) ? n - 1 : 10;
+    unsigned best_mask = 0;
+    double   best_cost = 1e30;
+
+    for (unsigned mask = 0; mask < (1u << free_bits); mask++) {
+        double at[ENGINE_MAX_CYL];
+        for (int i = 0; i < n; i++) {
+            double v = tdc[i] + ((i > 0 && ((mask >> (i - 1)) & 1u)) ? 360.0 : 0.0);
+            int j = i - 1;
+            while (j >= 0 && at[j] > v) { at[j + 1] = at[j]; j--; }
+            at[j + 1] = v;
+        }
+        /* The gaps always add up to 720, so the sum of their squares is
+         * smallest when they are all the same. */
+        double cost = 0.0;
+        for (int i = 0; i < n; i++) {
+            double gap = (i + 1 < n) ? at[i + 1] - at[i] : at[0] + 720.0 - at[n - 1];
+            cost += gap * gap;
+        }
+        if (cost < best_cost - 1e-6) { best_cost = cost; best_mask = mask; }
+    }
+
+    for (int i = 0; i < n; i++)
+        m->cyl[idx[i]].firing_deg =
+            tdc[i] + ((i > 0 && ((best_mask >> (i - 1)) & 1u)) ? 360.0 : 0.0);
+}
+
 void engine_build(const Scene *s, EngineModel *m)
 {
     memset(m, 0, sizeof(*m));
@@ -133,24 +189,7 @@ void engine_build(const Scene *s, EngineModel *m)
     m->displacement_cc = kin_swept_volume_cc(m->bore_mm, m->stroke_mm) * (double)(with_piston ? with_piston : complete);
     m->rod_ratio = kin_rod_ratio(m->rod_mm, m->stroke_mm);
 
-    /* Firing order: a four-stroke fires each cylinder once every two turns
-     * of the crank. Throws that share the same crank angle (a 360 degree
-     * twin, or cylinders paired across a V) take alternating revolutions so
-     * their power strokes do not try to land on top of each other. */
-    {
-        double seen[ENGINE_MAX_CYL]; int seen_n = 0;
-        for (int c = 0; c < throws; c++) {
-            if (m->cyl[c].rod_index < 0) { m->cyl[c].firing_deg = -1.0; continue; }
-            double base = fmod(m->cyl[c].kin.phase_deg, 360.0);
-            if (base < 0.0) base += 360.0;
-            int rev = 0;
-            for (int k = 0; k < seen_n; k++) {
-                if (fabs(seen[k] - base) < 0.01) rev = 1;
-            }
-            if (seen_n < ENGINE_MAX_CYL) seen[seen_n++] = base;
-            m->cyl[c].firing_deg = fmod(base + (rev ? 360.0 : 0.0), 720.0);
-        }
-    }
+    assign_firing(m);
 
     /* Compression ratio, from the parts actually bolted on -- not a number
      * the user types in. Everything above the piston crown at top dead

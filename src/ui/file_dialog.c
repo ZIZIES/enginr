@@ -96,6 +96,7 @@ static void enter_dir(FileDialogState *fd, const char *sub)
         snprintf(next, sizeof(next), "%s%c%s", fd->dir, PATH_SEP, sub);
     }
     snprintf(fd->dir, sizeof(fd->dir), "%s", next);
+    fd->replace_name[0] = '\0';
     fd->need_rescan = true;
 }
 
@@ -131,7 +132,7 @@ bool file_dialog_draw(FileDialogState *fd, char *out_path, size_t out_size)
         igTextDisabled("%s", fd->dir);
         igSeparator();
 
-        if (igBeginChild_Str("##fd_list", iv2(0.0f, -70.0f), ImGuiChildFlags_Borders, 0)) {
+        if (igBeginChild_Str("##fd_list", iv2(0.0f, -92.0f), ImGuiChildFlags_Borders, 0)) {
             if (igSelectable_Bool("..", false, ImGuiSelectableFlags_None, IV2_ZERO))
                 enter_dir(fd, "..");
 
@@ -159,9 +160,18 @@ bool file_dialog_draw(FileDialogState *fd, char *out_path, size_t out_size)
                    save_mode ? 0 : ImGuiInputTextFlags_ReadOnly, NULL, NULL);
 
         bool have_name = fd->filename[0] != '\0';
-        const char *confirm_label = save_mode ? "Save" : "Open";
+        /* Asking about one name is not permission to replace another. */
+        bool asking = fd->replace_name[0] != '\0';
+        if (asking && strcmp(fd->replace_name, fd->filename) != 0) {
+            fd->replace_name[0] = '\0';
+            asking = false;
+        }
+        if (asking) igTextColored(ivrgb(0xE5C07B), "%s", "That file already exists. Replace it?");
+
+        const char *confirm_label = asking ? "Replace" : save_mode ? "Save" : "Open";
         if (!have_name) igBeginDisabled(true);
-        if (igButton(confirm_label, IV2_ZERO)) confirmed = true;
+        bool replace = false;
+        if (igButton(confirm_label, IV2_ZERO)) { confirmed = true; replace = asking; }
         if (!have_name) igEndDisabled();
         igSameLine(0.0f, 8.0f);
         if (igButton("Cancel", IV2_ZERO)) { fd->open = false; igCloseCurrentPopup(); }
@@ -181,6 +191,13 @@ bool file_dialog_draw(FileDialogState *fd, char *out_path, size_t out_size)
                 FILE *f = fopen(out_path, "rb");
                 if (!f) { confirmed = false; snprintf(fd->error, sizeof(fd->error), "No such file."); }
                 else    fclose(f);
+            } else if (!asking || !replace) {
+                FILE *f = fopen(out_path, "rb");
+                if (f) {
+                    fclose(f);
+                    snprintf(fd->replace_name, sizeof(fd->replace_name), "%s", fd->filename);
+                    confirmed = false;
+                }
             }
         }
 

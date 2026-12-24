@@ -50,6 +50,19 @@ typedef enum PendingFileAction {
     FILE_ACTION_EXPORT_CSV
 } PendingFileAction;
 
+/* Things that throw the current project away, and so have to check for
+ * unsaved work first. */
+typedef enum DiscardAction {
+    DISCARD_NONE = 0,
+    DISCARD_NEW,
+    DISCARD_PRESET,
+    DISCARD_OPEN,
+    DISCARD_QUIT
+} DiscardAction;
+
+/* How many numbers app.c's operating_point() boils the settings down to. */
+#define OPERATING_POINT_LEN 14
+
 typedef struct AppState {
     AppSettings settings;
 
@@ -67,6 +80,7 @@ typedef struct AppState {
     double   crank_angle;      /* degrees, 0 .. 720 over a four-stroke cycle */
     float    rpm;
     float    step_degrees;     /* how far one Step advances the crank */
+    double   swept_deg;        /* how far the crank turned this frame */
     EngineModel engine;
 
     /* Combustion + operating point --------------------------------------
@@ -116,6 +130,9 @@ typedef struct AppState {
     double water_ingested;           /* 0 (dry) .. 1 (hydrolocked)          */
     bool   hydrolocked;
 
+    /* Latched once the block passes THERMAL_SEIZE_C. */
+    bool   seized;
+
     /* Analysis, recomputed alongside combustion every frame. */
     BalanceResult   balance;
     ValidityReport  validity;
@@ -155,11 +172,12 @@ typedef struct AppState {
      * follow the joint that no longer physically exists. */
     bool     failed;
     int      fail_cylinder;
-    int      fail_rod_index, fail_piston_index;
+    unsigned fail_rod_uid;      /* a uid, because indices move when parts are deleted */
     double   fail_sim_time;
-    Vector3  fail_rod_vel, fail_piston_vel;
-    Vector3  fail_rod_angvel, fail_piston_angvel;
+    Vector3  fail_rod_vel;
+    Vector3  fail_rod_angvel;
     PartLink fail_saved_link;   /* the rod's joint, snapshotted so a reset can restore it exactly */
+    Vector3  fail_saved_rot;
 
     ExhaustSynth exhaust;
 
@@ -206,6 +224,13 @@ typedef struct AppState {
     bool rebuild_layout;
     bool show_about;
     bool should_quit;
+
+    /* What the user asked for while there was unsaved work, held until they
+     * have answered the prompt (and finished the Save As, if it needs one). */
+    DiscardAction discard_action;
+    int           discard_preset;
+    bool          show_discard_modal;
+    double        saved_point[OPERATING_POINT_LEN];
     char status_msg[256];
     double status_msg_time;
 
@@ -235,11 +260,24 @@ void app_init(AppState *app);
 void app_shutdown(AppState *app);
 void app_frame(AppState *app);
 
+/* Why the engine cannot turn right now (broken rod, water, seized), or NULL
+ * when nothing is stopping it. Resetting the simulation clears all three. */
+const char *app_blocked_reason(const AppState *app);
+
 /* Transport actions, shared by the toolbar, the menu and the shortcuts. */
 void app_sim_run(AppState *app);
 void app_sim_pause(AppState *app);
 void app_sim_step(AppState *app);
 void app_sim_reset(AppState *app);
+
+/* New, preset, open and quit all go through here: it acts straight away when
+ * nothing would be lost, and otherwise asks first. */
+void app_request_discard(AppState *app, DiscardAction action, int preset_index);
+void app_discard_save(AppState *app);        /* prompt: Save            */
+void app_discard_proceed(AppState *app);     /* prompt: Don't Save      */
+void app_discard_cancel(AppState *app);      /* prompt: Cancel          */
+bool app_has_unsaved_work(const AppState *app);
+void app_mark_saved(AppState *app);
 
 /* Editing, all of which register with undo. */
 void app_new_project(AppState *app);

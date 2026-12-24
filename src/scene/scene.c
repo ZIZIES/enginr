@@ -83,6 +83,7 @@ void scene_duplicate_selected(Scene *s)
 {
     int original = s->count;
     int last = -1;
+    unsigned new_uid[SCENE_MAX_PARTS] = { 0 };   /* by original index */
     for (int i = 0; i < original; i++) {
         if (!s->selected[i]) continue;
         PartInstance copy = s->parts[i];
@@ -90,7 +91,19 @@ void scene_duplicate_selected(Scene *s)
         copy.pos.x += 4.0f;
         copy.pos.z += 4.0f;
         int idx = scene_add_instance(s, &copy);
-        if (idx >= 0) last = idx;
+        if (idx >= 0) { last = idx; new_uid[i] = s->parts[idx].uid; }
+    }
+
+    /* Joints between two copied parts now join the two copies. A joint to
+     * something that was not copied is dropped: that mount already has the
+     * original on it, and keeping it would drag the copy back inside. */
+    for (int i = original; i < s->count; i++) {
+        if (s->parts[i].link.parent_uid == 0) continue;
+        int parent = scene_index_of_uid(s, s->parts[i].link.parent_uid);
+        if (parent >= 0 && parent < original && new_uid[parent] != 0)
+            s->parts[i].link.parent_uid = new_uid[parent];
+        else
+            memset(&s->parts[i].link, 0, sizeof(PartLink));
     }
     if (last >= 0) {
         for (int i = 0; i < original; i++) s->selected[i] = false;

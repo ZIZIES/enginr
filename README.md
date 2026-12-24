@@ -20,7 +20,8 @@ actually built.
   They change air density, block temperature, friction and cold starting. Enough water down the
   intake will hydrolock it.
 - **Analysis:** torque, power, BSFC, P-V diagram, dyno sweep, vibration, rod stress, and a check
-  on whether the engine could really run. Over-rev it and a rod lets go.
+  on whether the engine could really run. Over-rev it and a rod lets go. Run it without enough
+  radiator and it overheats and seizes.
 - **Views:** heat and stress overlays, cutaway, exploded view.
 - **Sound:** an exhaust note synthesized from the engine's real firing order.
 - **Export:** OpenSCAD source, STL, and CSV of the full cycle.
@@ -77,7 +78,7 @@ Ctrl is Cmd on macOS. Press F1 in the app for the full list.
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | Space | Run / pause |
 | . | Advance one step |
-| Ctrl+R | Reset the simulation, repairing a failed engine |
+| Ctrl+R | Reset the simulation, repairing a broken, flooded or seized engine |
 | Ctrl+S / Ctrl+O | Save / open project |
 
 ## Command line
@@ -108,7 +109,8 @@ part of the cycle, using a Wiebe function for burn rate, Woschni's correlation f
 loss, and the Douaud and Eyzat integral for knock.
 
 There is no gas flow simulation. Volumetric efficiency is an input you set, so intake and
-exhaust geometry do not change the power figures. Treat the numbers as realistic estimates, not
+exhaust geometry do not change the power figures. All cylinders sit in one line: there are no
+V engines yet. Treat the numbers as realistic estimates, not
 as something to machine parts from.
 
 ## Source layout
