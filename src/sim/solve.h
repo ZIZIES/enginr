@@ -29,6 +29,7 @@ typedef struct EngineSpec {
     double      float_rpm;      /* where the valves stop following the cam, 0 = never */
 
     int firing, motored, open;  /* cylinders: lit, sealed but dead, not even sealed */
+    bool want_dead;             /* work out a dead cylinder even if there are none */
 } EngineSpec;
 
 typedef struct EngineSolution {

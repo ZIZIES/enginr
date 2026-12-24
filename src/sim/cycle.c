@@ -222,7 +222,9 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     if (ignited) {
         double lam = in->lambda;
         if (lam < 1.0) eff *= clampd(lam, 0.35, 1.0);
-        else if (lam > 1.35) eff *= clampd(1.0 - (lam - 1.35) * 1.1, 0.0, 1.0);
+        /* A diesel's flame burns round each droplet, where there is always a
+         * good mixture, so it runs as lean as it likes. */
+        else if (lam > 1.35 && in->ignition == IGN_SPARK) eff *= clampd(1.0 - (lam - 1.35) * 1.1, 0.0, 1.0);
         if (eff < 0.02) {
             ignited = false;
             snprintf(out->note, sizeof(out->note),
@@ -234,7 +236,8 @@ void cycle_run(const CycleInputs *in, CycleResult *out)
     out->soc_deg = soc;
 
     /* ---- how long the burn takes -------------------------------------- */
-    double lam_factor = exp(-3.2 * (in->lambda - 0.9) * (in->lambda - 0.9));
+    double lam_local = (in->ignition == IGN_COMPRESSION && in->lambda > 1.2) ? 1.2 : in->lambda;
+    double lam_factor = exp(-3.2 * (lam_local - 0.9) * (lam_local - 0.9));
     double s_turb = f->flame_speed_ms * (5.0 + 4.5 * sp) * lam_factor;
     if (s_turb < 0.3) s_turb = 0.3;
     double burn_ms = (bore_m * 0.5) / s_turb * 1000.0;

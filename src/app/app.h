@@ -18,6 +18,7 @@
 #include "sim/perf.h"
 #include "sim/solve.h"
 #include "sim/fitment.h"
+#include "sim/drive.h"
 #include "sim/atmosphere.h"
 #include "sim/thermal.h"
 #include "sim/balance.h"
@@ -65,6 +66,18 @@ typedef enum DiscardAction {
 /* How many numbers app.c's operating_point() boils the settings down to. */
 #define OPERATING_POINT_LEN 14
 
+/* Where the engine's speed comes from. */
+typedef enum SpeedMode {
+    SPEED_HELD = 0,     /* a test bench holds it at whatever rpm you pick, at full throttle */
+    SPEED_FREE          /* throttle, load and inertia decide */
+} SpeedMode;
+
+typedef enum EngineRun {
+    ENGINE_OFF = 0,
+    ENGINE_CRANKING,
+    ENGINE_ALIVE
+} EngineRun;
+
 typedef struct AppState {
     AppSettings settings;
 
@@ -80,10 +93,29 @@ typedef struct AppState {
     bool     step_request;
     double   sim_time;
     double   crank_angle;      /* degrees, 0 .. 720 over a four-stroke cycle */
-    float    rpm;
+    float    rpm;              /* an input when held, a result when running free */
     float    step_degrees;     /* how far one Step advances the crank */
     double   swept_deg;        /* how far the crank turned this frame */
     EngineModel engine;
+
+    /* Driving it, when speed_mode is SPEED_FREE ------------------------- */
+    SpeedMode   speed_mode;
+    EngineRun   run;
+    bool        ignition_on;
+    double      crank_time;       /* how long the starter has been at it, s */
+    float       throttle;         /* 0 .. 1, where the slider is            */
+    bool        rev_held;         /* the rev key: foot flat down            */
+    double      pedal;            /* what the engine sees; feet are not instant */
+    float       load_nm;
+    float       idle_rpm;
+    bool        limiter_on;
+    float       limiter_rpm;
+    DriveState  drive;
+    IdleControl idle;
+    double      inertia_kgm2;
+    double      clutch_nm;        /* what the clutch can hold, 0 = none fitted */
+    double      valve_damage;     /* 0 .. 1, builds up while the valves float  */
+    bool        valve_dropped;
 
     /* Combustion + operating point --------------------------------------
      * `fitment` says which cylinders have everything they need. One firing
@@ -106,6 +138,7 @@ typedef struct AppState {
 
     Fitment        fitment;
     EngineSolution solution;
+    EngineSpec     live;          /* fitment.spec at the current throttle and ignition */
     SolveCache     solve_cache;
 
     CycleInputs  cycle_in;
@@ -265,9 +298,19 @@ void app_init(AppState *app);
 void app_shutdown(AppState *app);
 void app_frame(AppState *app);
 
-/* Why the engine cannot turn right now (broken rod, water, seized), or NULL
- * when nothing is stopping it. Resetting the simulation clears all three. */
+/* Why the engine cannot turn right now (broken rod or valve, water, seized), or NULL
+ * when nothing is stopping it. Resetting the simulation clears them all. */
 const char *app_blocked_reason(const AppState *app);
+
+/* Turns the key. Starting also sets the simulation running. */
+void app_engine_start(AppState *app);
+void app_engine_stop(AppState *app);
+void app_engine_at_rest(AppState *app);     /* off and still, for a new or reset engine */
+void app_set_speed_mode(AppState *app, SpeedMode mode);
+
+/* Moves the simulation on by dt seconds: crank, combustion, heat, loads.
+ * Everything app_frame() does apart from input, sound and drawing. */
+void app_tick(AppState *app, double dt);
 
 /* Transport actions, shared by the toolbar, the menu and the shortcuts. */
 void app_sim_run(AppState *app);

@@ -70,6 +70,10 @@ bool project_save(const AppState *app, const char *path)
     cJSON_AddNumberToObject(root, "lambda", app->lambda);
     cJSON_AddNumberToObject(root, "spark_advance_deg", app->spark_advance_deg);
     cJSON_AddNumberToObject(root, "rpm", app->rpm);
+    cJSON_AddBoolToObject(root, "hold_rpm", app->speed_mode == SPEED_HELD);
+    cJSON_AddNumberToObject(root, "idle_rpm", app->idle_rpm);
+    cJSON_AddBoolToObject(root, "limiter_on", app->limiter_on);
+    cJSON_AddNumberToObject(root, "limiter_rpm", app->limiter_rpm);
 
     cJSON *atmo = cJSON_CreateObject();
     cJSON_AddNumberToObject(atmo, "temperature_c", app->atmo.temperature_c);
@@ -252,6 +256,10 @@ bool project_load(AppState *app, const char *path)
     app->lambda                = (float)jnum(root, "lambda", 1.0);
     app->spark_advance_deg     = (float)jnum(root, "spark_advance_deg", 10.0);
     app->rpm                   = (float)jnum(root, "rpm", 3000.0);
+    app->idle_rpm              = (float)jnum(root, "idle_rpm", 850.0);
+    app->limiter_rpm           = (float)jnum(root, "limiter_rpm", 6500.0);
+    app->limiter_on            = !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "limiter_on"));
+    app->speed_mode            = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "hold_rpm")) ? SPEED_HELD : SPEED_FREE;
 
     const cJSON *atmo = cJSON_GetObjectItemCaseSensitive(root, "atmosphere");
     if (cJSON_IsObject(atmo)) {
@@ -267,6 +275,8 @@ bool project_load(AppState *app, const char *path)
         app->weather.snow_intensity = (float)jnum(weather, "snow", app->weather.snow_intensity);
         app->weather.wind_speed_ms  = (float)jnum(weather, "wind", app->weather.wind_speed_ms);
     }
+
+    app_engine_at_rest(app);    /* a different engine is not already running */
 
     cJSON_Delete(root);
     app_mark_saved(app);

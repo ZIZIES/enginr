@@ -1796,6 +1796,258 @@ static void test_solve_cache(void)
     check(wrong == 0, "cached and fresh agree at every speed (%d differ)", wrong);
 }
 
+/* ------------------------------------------------------ running by itself */
+
+/* A cold preset with nothing holding its speed. */
+static AppState *free_preset(const char *id)
+{
+    AppState *app = warm_preset(id);
+    app->block_temp_c = app->atmo.temperature_c;
+    app->speed_mode   = SPEED_FREE;
+    app->rpm          = 0.0f;
+    app->idle_rpm     = 850.0f;
+    app->limiter_on   = true;
+    app->limiter_rpm  = 6500.0f;
+    app_tick(app, 0.0);
+    return app;
+}
+
+static double g_lo, g_hi;       /* speed range over the last run_for() */
+
+static void run_for(AppState *app, double seconds)
+{
+    g_lo = 1e9; g_hi = 0.0;
+    for (double t = 0.0; t < seconds && app->sim_state == SIM_RUNNING; t += 1.0 / 30.0) {
+        app_tick(app, 1.0 / 30.0);
+        g_lo = fmin(g_lo, app->rpm);
+        g_hi = fmax(g_hi, app->rpm);
+    }
+}
+
+static AppState *idling(const char *id)
+{
+    AppState *app = free_preset(id);
+    app_engine_start(app);
+    run_for(app, 4.0);
+    return app;
+}
+
+/* One cylinder with nothing in it but outside air, so only the moving metal
+ * is left. */
+static void bare_crank(DriveInputs *in, CycleResult *air)
+{
+    memset(air, 0, sizeof(*air));
+    for (int i = 0; i < CYCLE_SAMPLES; i++) air->p[i] = 101.325;
+    memset(in, 0, sizeof(*in));
+    in->count         = 1;
+    in->bore_mm       = 86.0;
+    in->stroke_mm     = 86.0;
+    in->p_ambient_kpa = 101.325;
+    in->inertia_kgm2  = 0.01;
+    in->cyl[0].kin      = (SliderCrank){ 86.0, 143.0, 86.0, 0.0 };
+    in->cyl[0].recip_kg = 0.8;
+    in->cyl[0].lit = in->cyl[0].dead = air;
+}
+
+static void test_crank_mechanics(void)
+{
+    printf("drive: a crank with no gas and no friction keeps its energy\n");
+    static CycleResult air;
+    DriveInputs in;
+    DriveState  d;
+    bare_crank(&in, &air);
+    memset(&d, 0, sizeof(d));
+    d.omega = 400.0;
+
+    double e0 = 0.0, worst = 0.0, slow = 1e9, fast = 0.0;
+    for (int i = 0; i < 2000; i++) {
+        SliderState st;
+        kin_solve(&in.cyl[0].kin, d.angle_deg, 60.0 / (2.0 * ENGINR_PI), &st);
+        double e = 0.5 * (in.inertia_kgm2 + in.cyl[0].recip_kg * st.vel_ms * st.vel_ms) * d.omega * d.omega;
+        if (i == 0) e0 = e;
+        worst = fmax(worst, fabs(e / e0 - 1.0));
+        slow = fmin(slow, d.omega);
+        fast = fmax(fast, d.omega);
+        drive_advance(&d, &in, 0.0005);
+    }
+    check(worst < 0.01, "it drifts by %.2f%% over a second", worst * 100.0);
+    check(fast > 1.02 * slow, "while the piston makes it speed up and slow down (%.0f to %.0f rad/s)", slow, fast);
+
+    memset(&d, 0, sizeof(d));
+    d.omega    = 5.0;
+    in.load_nm = 500.0;
+    drive_advance(&d, &in, 0.1);
+    double at = d.angle_deg;
+    double moved = drive_advance(&d, &in, 0.5);
+    check(d.omega == 0.0 && moved == 0.0 && d.angle_deg == at, "a load stops it dead and never turns it backwards");
+}
+
+static void test_starts_and_idles(void)
+{
+    printf("drive: every preset starts, idles and switches off\n");
+    for (int p = 0; p < preset_count(); p++) {
+        const char *id = preset_at(p)->id;
+        AppState *app = free_preset(id);
+        run_for(app, 0.5);
+        check(app->rpm == 0.0f, "%s: sits still until started", id);
+        app_engine_start(app);
+        run_for(app, 2.0);
+        check(app->run == ENGINE_ALIVE, "%s: catches within two seconds (%.0f rpm)", id, app->rpm);
+        run_for(app, 5.0);
+        run_for(app, 2.0);
+        check(g_lo > 750.0 && g_hi < 950.0, "%s: idles near 850 (%.0f to %.0f)", id, g_lo, g_hi);
+        app_engine_stop(app);
+        run_for(app, 6.0);
+        check(app->rpm == 0.0f, "%s: stops when switched off (%.0f rpm)", id, app->rpm);
+    }
+}
+
+static void test_will_not_start_broken(void)
+{
+    printf("drive: an incomplete engine cranks but never starts\n");
+    AppState *app = free_preset("single");
+    scene_remove(&app->scene, find_part(&app->scene, "spark_plug"));
+    app_engine_start(app);
+    run_for(app, 2.0);
+    check(app->run == ENGINE_CRANKING && app->rpm > 60.0f && app->rpm < 400.0f, "the starter turns it (%.0f rpm)", app->rpm);
+    run_for(app, 6.0);
+    check(app->run == ENGINE_OFF && app->drive.fired == 0, "it gives up without firing once");
+    check(strstr(app->status_msg, "spark plug") != NULL, "and says why: %s", app->status_msg);
+
+    app = free_preset("single");
+    scene_remove(&app->scene, find_part(&app->scene, "flywheel"));
+    app_tick(app, 0.0);
+    app_engine_start(app);
+    check(app->run == ENGINE_OFF, "with no flywheel the starter has nothing to turn");
+}
+
+static void test_throttle_load_and_stall(void)
+{
+    printf("drive: throttle revs it, load slows it, too much stalls it\n");
+    AppState *app = idling("inline4");
+    app->throttle = 1.0f;
+    run_for(app, 3.0);
+    run_for(app, 1.0);
+    check(g_lo > 6300.0 && g_hi < 6700.0, "flat out it sits on the limiter (%.0f to %.0f)", g_lo, g_hi);
+
+    app->load_nm = 100.0f;
+    run_for(app, 6.0);
+    double steady = app->rpm;
+    engine_solve(&app->fitment.spec, steady, app->friction_multiplier, NULL, &g_parts_sol);
+    check(steady > 4500.0 && steady < 6400.0 && fabs(g_parts_sol.perf.brake_torque_nm - 100.0) < 8.0,
+          "loaded, it settles where torque meets load (%.0f rpm, %.0f Nm)", steady, g_parts_sol.perf.brake_torque_nm);
+
+    app->throttle = 0.0f;
+    run_for(app, 6.0);
+    check(app->run == ENGINE_OFF && app->rpm < 60.0f, "lift off with the load still on and it stalls");
+    check(strstr(app->status_msg, "Stalled") != NULL, "and says so: %s", app->status_msg);
+
+    app->load_nm = 0.0f;
+    app_engine_start(app);
+    run_for(app, 4.0);
+    check(app->run == ENGINE_ALIVE, "take the load off and it starts again");
+}
+
+static double seconds_to(AppState *app, double rpm)
+{
+    app->throttle = 1.0f;
+    double t = 0.0;
+    while (app->rpm < rpm && t < 10.0) { app_tick(app, 1.0 / 60.0); t += 1.0 / 60.0; }
+    return t;
+}
+
+static void test_flywheel_weight(void)
+{
+    printf("drive: a heavy flywheel revs slowly\n");
+    double normal = seconds_to(idling("inline4"), 5000.0);
+    AppState *app = idling("inline4");
+    set_all(&app->scene, "flywheel", "thick", 90.0f);
+    double heavy = seconds_to(app, 5000.0);
+    check(heavy > 1.6 * normal, "to 5000 rpm in %.2f s, or %.2f s with a thick one", normal, heavy);
+}
+
+static void test_over_rev_blows_it(void)
+{
+    printf("drive: with no limiter it revs until it breaks\n");
+    AppState *app = idling("inline4");
+    app->throttle = 1.0f;
+    run_for(app, 15.0);
+    check(app_blocked_reason(app) == NULL, "the limiter protects it");
+    app->limiter_on = false;
+    run_for(app, 15.0);
+    check(app->valve_dropped && app->sim_state != SIM_RUNNING, "without it a valve goes at %.0f rpm", app->rpm);
+    app_engine_start(app);
+    check(app->run != ENGINE_CRANKING, "it will not start again like that");
+    app_sim_reset(app);
+    app->throttle = 0.0f;
+    app_engine_start(app);
+    run_for(app, 3.0);
+    check(app->run == ENGINE_ALIVE, "a reset repairs it");
+}
+
+static void test_clutch_slips(void)
+{
+    printf("drive: a clutch only passes what it can hold\n");
+    AppState *app = idling("inline4");
+    app->throttle = 1.0f;
+    app->load_nm  = 240.0f;
+    set_all(&app->scene, "clutch", "clamp", 1000.0f);
+    run_for(app, 4.0);
+    check(app->run == ENGINE_ALIVE && app->rpm > 3000.0f, "a weak one slips and the engine keeps going");
+    set_all(&app->scene, "clutch", "clamp", 8000.0f);
+    run_for(app, 4.0);
+    check(app->run == ENGINE_OFF, "a strong one drags it to a stop");
+}
+
+static void test_diesel_runs_lean(void)
+{
+    printf("drive: a diesel is throttled by its fuel\n");
+    AppState *app = free_preset("single");
+    app->ignition_mode     = IGN_COMPRESSION;
+    app->fuel_index        = fuel_index("diesel");
+    app->lambda            = 1.4f;
+    app->spark_advance_deg = 12.0f;
+    app->limiter_rpm       = 4500.0f;
+    set_all(&app->scene, "cylinder_head", "chamber", 23.0f);
+    app_tick(app, 0.0);
+    check(app->engine.compression_ratio > 16.0, "squeezed to %.1f:1", app->engine.compression_ratio);
+    app_engine_start(app);
+    run_for(app, 10.0);
+    check(app->run == ENGINE_ALIVE && app->rpm > 600.0f && app->rpm < 1300.0f, "it starts with no spark and idles (%.0f rpm)", app->rpm);
+    check(app->solution.lambda > 2.5 && app->solution.ve > 0.7, "on a full breath of air and little fuel (lambda %.1f)", app->solution.lambda);
+}
+
+static void test_frame_rate_does_not_matter(void)
+{
+    printf("drive: the same engine at 30 and 240 frames a second\n");
+    double at[2];
+    for (int k = 0; k < 2; k++) {
+        double dt = k ? 1.0 / 240.0 : 1.0 / 30.0;
+        AppState *app = idling("inline4");
+        app->throttle = 0.3f;
+        app->load_nm  = 60.0f;
+        for (double t = 0.0; t < 8.0; t += dt) app_tick(app, dt);
+        at[k] = app->rpm;
+    }
+    check(fabs(at[0] - at[1]) < 0.03 * at[1], "both settle at the same speed (%.0f and %.0f rpm)", at[0], at[1]);
+}
+
+static void test_letting_go_of_a_held_engine(void)
+{
+    printf("drive: switching between held and free\n");
+    AppState *app = warm_preset("inline4");
+    app->idle_rpm    = 850.0f;
+    app->limiter_rpm = 6500.0f;
+    app->limiter_on  = true;
+    app->sim_state   = SIM_RUNNING;
+    app_tick(app, 1.0 / 60.0);
+    app_set_speed_mode(app, SPEED_FREE);
+    app_tick(app, 1.0 / 60.0);
+    check(app->run == ENGINE_ALIVE && app->rpm > 2700.0f, "let go at 3000 it carries on from there (%.0f)", app->rpm);
+    run_for(app, 12.0);
+    check(app->run == ENGINE_ALIVE && app->rpm < 1000.0f, "and coasts down to an idle (%.0f)", app->rpm);
+}
+
 /* -------------------------------------------------- against real engines */
 
 /* A cylinder can only fire with its piston at the top of the bore, whatever
@@ -2625,6 +2877,10 @@ static void test_project_save_load_roundtrip(void)
     app.lambda = 1.15f;
     app.spark_advance_deg = 22.0f;
     app.rpm = 4200.0f;
+    app.speed_mode  = SPEED_HELD;
+    app.idle_rpm    = 1100.0f;
+    app.limiter_on  = false;
+    app.limiter_rpm = 7200.0f;
     atmosphere_defaults(&app.atmo);
     app.atmo.temperature_c = -5.0;
     app.atmo.altitude_m = 1200.0;
@@ -2664,6 +2920,8 @@ static void test_project_save_load_roundtrip(void)
     check(loaded.fuel_index == app.fuel_index, "fuel choice round-trips");
     check(loaded.ignition_mode == app.ignition_mode, "ignition mode round-trips");
     check(fabsf(loaded.rpm - app.rpm) < 0.01f, "rpm round-trips");
+    check(loaded.speed_mode == SPEED_HELD && loaded.idle_rpm == 1100.0f && !loaded.limiter_on && loaded.limiter_rpm == 7200.0f,
+          "so do the idle speed, rev limiter and whether the speed is held");
     check(fabsf((float)loaded.atmo.temperature_c - (float)app.atmo.temperature_c) < 0.01f, "ambient temperature round-trips");
     check(fabsf((float)loaded.atmo.altitude_m - (float)app.atmo.altitude_m) < 0.01f, "altitude round-trips");
     check(fabsf(loaded.weather.rain_intensity - app.weather.rain_intensity) < 0.01f, "rain intensity round-trips");
@@ -2729,6 +2987,16 @@ int selftest_run(void)
     test_airway_parts_shape_the_curve();
     test_supply_limits();
     test_solve_cache();
+    test_crank_mechanics();
+    test_starts_and_idles();
+    test_will_not_start_broken();
+    test_throttle_load_and_stall();
+    test_flywheel_weight();
+    test_over_rev_blows_it();
+    test_clutch_slips();
+    test_diesel_runs_lean();
+    test_frame_rate_does_not_matter();
+    test_letting_go_of_a_held_engine();
     test_firing_happens_at_tdc();
     test_filling_sets_pressure();
     test_evaporation_cools_the_charge();

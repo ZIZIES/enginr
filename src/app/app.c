@@ -35,7 +35,17 @@ void app_init(AppState *app)
     app->step_request = false;
     app->sim_time     = 0.0;
     app->crank_angle  = 0.0;
-    app->rpm          = 1000.0f;
+    app->rpm          = 0.0f;
+    app->speed_mode   = SPEED_FREE;
+    app->run          = ENGINE_OFF;
+    app->ignition_on  = false;
+    app->throttle     = 0.0f;
+    app->load_nm      = 0.0f;
+    app->idle_rpm     = 850.0f;
+    app->limiter_on   = true;
+    app->limiter_rpm  = 6500.0f;
+    memset(&app->drive, 0, sizeof(app->drive));
+    memset(&app->idle, 0, sizeof(app->idle));
     app->step_degrees = 10.0f;
     engine_build(&app->scene, &app->engine);
 
@@ -128,6 +138,7 @@ const char *app_blocked_reason(const AppState *app)
     if (app->failed)      return "A connecting rod is broken: reset the simulation to repair it";
     if (app->hydrolocked) return "Hydrolocked: reset the simulation to drain the cylinders";
     if (app->seized)      return "Seized from overheating: reset the simulation to repair it";
+    if (app->valve_dropped) return "A piston hit a valve: reset the simulation to repair it";
     return NULL;
 }
 
@@ -137,6 +148,148 @@ void app_sim_run(AppState *app)
     if (why) { app_status(app, "%s", why); return; }
     app->sim_state = SIM_RUNNING;
     app_status(app, "Running");
+    if (app->speed_mode == SPEED_FREE && app->run == ENGINE_OFF && app->drive.rpm_avg < 30.0)
+        app_engine_start(app);
+}
+
+/* ------------------------------------------------------------- the key */
+
+void app_engine_at_rest(AppState *app)
+{
+    app->run         = ENGINE_OFF;
+    app->ignition_on = false;
+    app->crank_time  = 0.0;
+    app->pedal       = 0.0;
+    memset(&app->drive, 0, sizeof(app->drive));
+    memset(&app->idle, 0, sizeof(app->idle));
+    app->drive.angle_deg = app->crank_angle;
+    if (app->speed_mode == SPEED_FREE) app->rpm = 0.0f;
+}
+
+void app_engine_start(AppState *app)
+{
+    const char *why = app_blocked_reason(app);
+    if (why) { app_status(app, "%s", why); return; }
+    if (app->speed_mode != SPEED_FREE || app->run != ENGINE_OFF) return;
+    if (!app->engine.has_crank) { app_status(app, "There is no crankshaft to turn"); return; }
+    if (drive_find_on_crank(&app->scene, &app->engine, "flywheel") < 0) {
+        app_status(app, "The starter turns the flywheel's ring gear, and there is no flywheel on the crank");
+        return;
+    }
+    app->sim_state   = SIM_RUNNING;
+    app->ignition_on = true;
+    app->run         = ENGINE_CRANKING;
+    app->crank_time  = 0.0;
+    /* Extra air to get going on, the way an idle valve opens for a start. */
+    app->idle.integral = 0.6;
+    app_status(app, "Cranking");
+}
+
+void app_engine_stop(AppState *app)
+{
+    app->ignition_on = false;
+    app->run         = ENGINE_OFF;
+    app_status(app, "Ignition off");
+}
+
+void app_set_speed_mode(AppState *app, SpeedMode mode)
+{
+    if (mode == app->speed_mode) return;
+    app->speed_mode = mode;
+    if (mode == SPEED_HELD) {
+        if (app->rpm < 500.0f) app->rpm = 3000.0f;
+        app->run         = ENGINE_OFF;
+        app->ignition_on = false;
+        return;
+    }
+    /* Let go of a running engine and it carries on from the speed it had. */
+    float rpm = app->rpm;
+    bool  was = app->sim_state == SIM_RUNNING;
+    app_engine_at_rest(app);
+    if (was && rpm > 300.0f && app->fitment.firing > 0) {
+        app->ignition_on     = true;
+        app->run             = ENGINE_ALIVE;
+        app->idle.integral   = 0.4;
+        app->drive.omega     = rpm * 2.0 * ENGINR_PI / 60.0;
+        app->drive.rpm_avg   = rpm;
+        app->rpm             = rpm;
+        for (int c = 0; c < ENGINE_MAX_CYL; c++) app->drive.lit[c] = app->engine.cyl[c].fires;
+    }
+}
+
+/* Works the pedal, idle valve, clutch and starter, then lets the crank go. */
+static double advance_free(AppState *app, double dt)
+{
+    const EngineModel *em = &app->engine;
+    DriveState *d = &app->drive;
+
+    double want = app->rev_held ? 1.0 : (double)app->throttle;
+    app->pedal += clampd(want - app->pedal, -8.0 * dt, 8.0 * dt);
+    idle_control_step(&app->idle, d->rpm_avg, app->idle_rpm,
+                      app->pedal < 0.02 && app->run == ENGINE_ALIVE, dt);
+    if (app->run == ENGINE_CRANKING) app->idle.output = app->idle.integral;   /* parked until it catches */
+
+    app->inertia_kgm2 = drive_inertia(&app->scene, em);
+    int clutch = drive_find_on_crank(&app->scene, em, "clutch");
+    app->clutch_nm = clutch >= 0 ? drive_clutch_capacity_nm(&app->scene.parts[clutch]) : 0.0;
+
+    DriveInputs in;
+    memset(&in, 0, sizeof(in));
+    in.bore_mm       = em->bore_mm;
+    in.stroke_mm     = em->stroke_mm;
+    in.p_ambient_kpa = app->atmo_now.pressure_kpa;
+    in.inertia_kgm2  = app->inertia_kgm2;
+    in.friction_mult = app->friction_multiplier;
+    in.ignition_on   = app->ignition_on;
+    in.ignition_deg  = app->spark_advance_deg;
+    in.limiter_rpm   = app->limiter_on ? (double)app->limiter_rpm : 0.0;
+    /* Nobody lets the clutch in until it is running. */
+    in.load_nm = app->run == ENGINE_ALIVE ? (double)app->load_nm : 0.0;
+    if (clutch >= 0 && in.load_nm > app->clutch_nm) in.load_nm = app->clutch_nm;
+    /* A starter sized for the engine it is bolted to. */
+    if (app->run == ENGINE_CRANKING) in.starter_nm = 50.0 + 60.0 * em->displacement_cc / 1000.0;
+
+    const EngineSolution *sol = &app->solution;
+    for (int c = 0; app->combustion_ready && c < em->throw_count; c++) {
+        if (em->cyl[c].piston_index < 0) continue;
+        DriveCylinder *cy = &in.cyl[in.count];
+        cy->kin        = em->cyl[c].kin;
+        cy->firing_deg = em->cyl[c].firing_deg;
+        cy->recip_kg   = em->cyl[c].recip_mass_kg;
+        cy->can_fire   = app->fitment.missing[c] == 0 && app->live.firing > 0 && !sol->weak_spark;
+        cy->dead       = app->fitment.sealed[c] ? &sol->dead : &sol->open;
+        cy->lit        = cy->can_fire ? &sol->fire : cy->dead;
+        in.count++;
+    }
+
+    /* drive.c counts cylinders that have pistons; everyone else counts throws. */
+    bool lit[ENGINE_MAX_CYL];
+    memcpy(lit, d->lit, sizeof(lit));
+    for (int c = 0, k = 0; c < em->throw_count; c++) if (em->cyl[c].piston_index >= 0) d->lit[k++] = lit[c];
+    d->angle_deg = app->crank_angle;
+    double turned = drive_advance(d, &in, dt);
+    memcpy(lit, d->lit, sizeof(lit));
+    memset(d->lit, 0, sizeof(d->lit));
+    for (int c = 0, k = 0; c < em->throw_count; c++) if (em->cyl[c].piston_index >= 0) d->lit[c] = lit[k++];
+
+    app->crank_angle = d->angle_deg;
+    app->rpm = d->rpm_avg > 0.0 ? (float)d->rpm_avg : 0.0f;
+
+    if (app->run == ENGINE_CRANKING) {
+        app->crank_time += dt;
+        if (d->rpm_avg > 450.0 && d->since_fired_s < 0.5) {
+            app->run = ENGINE_ALIVE;
+            app_status(app, "Running");
+        } else if (app->crank_time > 5.0) {
+            app_engine_stop(app);
+            app_status(app, "Will not start: %s", app->cycle.note);
+        }
+    } else if (app->run == ENGINE_ALIVE && d->rpm_avg < 60.0) {
+        app_engine_stop(app);
+        app_status(app, app->load_nm > 1.0f ? "Stalled: too much load for the torque it was making"
+                                            : "Stalled");
+    }
+    return turned;
 }
 
 void app_sim_pause(AppState *app) { if (app->sim_state == SIM_RUNNING) { app->sim_state = SIM_PAUSED; app_status(app, "Paused"); } }
@@ -163,6 +316,9 @@ void app_sim_reset(AppState *app)
     app->water_ingested = 0.0;
     app->hydrolocked    = false;
     app->seized         = false;
+    app->valve_dropped  = false;
+    app->valve_damage   = 0.0;
+    app_engine_at_rest(app);
     app->thermal_history_count = 0;
     app->thermal_history_pos   = 0;
     app->thermal_history_accum = 0.0;
@@ -230,7 +386,8 @@ static void operating_point(const AppState *app, double out[OPERATING_POINT_LEN]
     out[n++] = app->weather.rain_intensity;
     out[n++] = app->weather.snow_intensity;
     out[n++] = app->weather.wind_speed_ms;
-    while (n < OPERATING_POINT_LEN) out[n++] = 0.0;
+    out[n++] = app->idle_rpm;
+    out[n++] = app->limiter_on ? app->limiter_rpm : 0.0;
 }
 
 void app_mark_saved(AppState *app)
@@ -524,6 +681,36 @@ void app_frame_selection(AppState *app)
         viewcam_frame(&app->cam, scene_bounds(&app->scene));
 }
 
+/* Turns the pedal, the idle valve and the key into the engine to solve. */
+static void set_live_controls(AppState *app)
+{
+    EngineSpec *live = &app->live;
+
+    /* The answer hardly changes over 2% of speed or 1% of throttle, and
+     * rounding to that lets the solver reuse recent work. */
+    double rpm = clampd(app->rpm, 300.0, 30000.0);
+    rpm = exp(floor(log(rpm) / 0.02 + 0.5) * 0.02);
+    live->cyc.rpm = rpm;
+
+    double idle = app->idle.output, pedal = clampd(app->pedal, 0.0, 1.0);
+    if (live->cyc.ignition == IGN_SPARK) {
+        /* The part's own opening is as far as the pedal can push it. */
+        double shut = 8.0 * idle, full = live->air.throttle_open_deg;
+        double deg = shut + pedal * (full - shut);
+        live->air.throttle_open_deg = floor(clampd(deg, 0.0, full) * 4.0 + 0.5) / 4.0;
+    } else {
+        /* A diesel breathes freely and meters its fuel instead. */
+        double fuel = 0.35 * idle;
+        fuel = floor((fuel + pedal * (1.0 - fuel)) * 100.0 + 0.5) / 100.0;
+        live->cyc.lambda /= clampd(fuel, 0.02, 1.0);
+    }
+
+    if (!app->ignition_on) { live->motored += live->firing; live->firing = 0; }
+    /* Strokes that miss their spark need to know what no spark looks like. */
+    live->want_dead = live->firing > 0 &&
+                      (app->rpm < 700.0f || (app->limiter_on && app->rpm > 0.93f * app->limiter_rpm));
+}
+
 void app_update_combustion(AppState *app)
 {
     const EngineModel *em = &app->engine;
@@ -563,15 +750,19 @@ void app_update_combustion(AppState *app)
     ci->rpm = (app->rpm > 200.0f) ? (double)app->rpm : 200.0;
 
     app->friction_multiplier = thermal_friction_multiplier(app->block_temp_c);
-    engine_solve(&app->fitment.spec, ci->rpm, app->friction_multiplier, &app->solve_cache, &app->solution);
+    app->live = app->fitment.spec;
+    if (app->speed_mode == SPEED_FREE) set_live_controls(app);
+    engine_solve(&app->live, app->live.cyc.rpm, app->friction_multiplier, &app->solve_cache, &app->solution);
 
-    app->cycle    = *solution_main_cycle(&app->fitment.spec, &app->solution);
+    app->cycle    = *solution_main_cycle(&app->live, &app->solution);
     app->perf     = app->solution.perf;
     app->cycle_in = *ci;
     app->cycle_in.ve     = app->solution.ve;
     app->cycle_in.lambda = app->solution.lambda;
 
-    if (app->fitment.firing == 0) {
+    if (app->fitment.firing > 0 && app->live.firing == 0) {
+        snprintf(app->cycle.note, sizeof(app->cycle.note), "The ignition is off.");
+    } else if (app->fitment.firing == 0) {
         Need need = fitment_first_missing(&app->fitment, &app->engine);
         fitment_describe(&app->fitment, &app->engine, need, app->cycle.note, sizeof(app->cycle.note));
     }
@@ -582,7 +773,10 @@ const CycleResult *app_cylinder_cycle(const AppState *app, int c)
 {
     const EngineSolution *sol = &app->solution;
     if (c < 0 || c >= ENGINE_MAX_CYL || !app->fitment.sealed[c]) return &sol->open;
-    return (app->fitment.missing[c] == 0 && !sol->weak_spark) ? &sol->fire : &sol->dead;
+    bool lit = app->live.firing > 0 && app->fitment.missing[c] == 0 && !sol->weak_spark;
+    /* Without a dead trace to show, near enough is the lit one. */
+    if (app->speed_mode == SPEED_FREE && !app->drive.lit[c] && sol->dead.trapped_mass_g > 0.0) lit = false;
+    return lit ? &sol->fire : &sol->dead;
 }
 
 void app_update_thermal(AppState *app, float dt_s)
@@ -598,6 +792,9 @@ void app_update_thermal(AppState *app, float dt_s)
         double friction_watts = (app->perf.indicated_power_kw - app->perf.brake_power_kw) * 1000.0;
         if (friction_watts < 0.0) friction_watts = 0.0;
         heat_in_watts = wall_watts + friction_watts;
+        /* The cycle is never solved below cranking speed, but a crank that is
+         * barely turning makes barely any heat. */
+        heat_in_watts *= clampd(app->rpm / app->live.cyc.rpm, 0.0, 1.0);
     }
 
     /* A real radiator, if one is fitted, sets how much surface area is
@@ -874,6 +1071,18 @@ void app_update_loads(AppState *app)
         trigger_failure(app, break_cyl);
     }
 
+    /* A valve that no longer follows its cam is still hanging open when the
+     * piston comes back up. A moment of that is survivable. */
+    if (app->sim_state == SIM_RUNNING && app->speed_mode == SPEED_FREE && !app->failed) {
+        double secs = app->rpm > 1.0f ? swept / (6.0 * app->rpm) : 0.0;
+        app->valve_damage += app->solution.float_loss * 2.5 * secs;
+        if (app->valve_damage >= 1.0) {
+            app->valve_dropped = true;
+            app_sim_pause(app);
+            app_status(app, "Blown up: the valves floated at %.0f rpm and a piston hit one", app->rpm);
+        }
+    }
+
     /* The crankshaft is one rigid part serving every throw, so colour it by
      * whichever cylinder is loading it hardest right now. */
     if (em->crank_index >= 0 && em->crank_index < SCENE_MAX_PARTS)
@@ -940,6 +1149,7 @@ void app_update_flashes(AppState *app)
     for (int c = 0; c < em->throw_count && app->flash_count < ENGINE_MAX_CYL; c++) {
         int pi = em->cyl[c].piston_index;
         if (pi < 0 || pi >= app->scene.count || !em->cyl[c].fires) continue;
+        if (app->speed_mode == SPEED_FREE && !app->drive.lit[c]) continue;
 
         double theta_c = app->crank_angle - em->cyl[c].firing_deg;
         while (theta_c < 0.0)    theta_c += 720.0;
@@ -1013,6 +1223,7 @@ static void handle_shortcuts(AppState *app)
     }
     if (IsKeyPressed(KEY_PERIOD))   app_sim_step(app);
     if (mod && IsKeyPressed(KEY_R)) app_sim_reset(app);
+    if (!mod && IsKeyPressed(KEY_I)) { if (app->run == ENGINE_OFF) app_engine_start(app); else app_engine_stop(app); }
     if (mod && IsKeyPressed(KEY_Q)) app_request_discard(app, DISCARD_QUIT, 0);
     if (mod && IsKeyPressed(KEY_N)) app_request_discard(app, DISCARD_NEW, 0);
     if (mod && IsKeyPressed(KEY_O)) app_request_discard(app, DISCARD_OPEN, 0);
@@ -1231,6 +1442,38 @@ static void update_viewport_interaction(AppState *app)
 
 /* ----------------------------------------------------------------- frame */
 
+void app_tick(AppState *app, double dt)
+{
+    if (dt > 0.1) dt = 0.1;            /* never jump after a stall */
+
+    app->swept_deg = 0.0;
+    if (app->sim_state == SIM_RUNNING) {
+        app->sim_time += dt;
+        if (app->speed_mode == SPEED_FREE) {
+            app->swept_deg = advance_free(app, dt);
+        } else {
+            app->swept_deg    = (double)app->rpm * 6.0 * dt;    /* n rpm is 6n degrees a second */
+            app->crank_angle += app->swept_deg;
+        }
+    } else if (app->step_request) {
+        app->crank_angle += app->step_degrees;
+        if (app->rpm > 1e-6f) app->sim_time += app->step_degrees / ((double)app->rpm * 6.0);
+        app->step_request = false;
+    }
+    app->crank_angle = fmod(app->crank_angle, 720.0);
+    if (app->crank_angle < 0.0) app->crank_angle += 720.0;
+
+    /* Work out what the user has built, then pose it. */
+    engine_build(&app->scene, &app->engine);
+    engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
+    app_update_combustion(app);
+    app_update_thermal(app, (float)dt);
+    app_update_analysis(app);
+    app_update_loads(app);
+    app_update_overlay_colors(app);
+    app_update_flashes(app);
+}
+
 void app_frame(AppState *app)
 {
     /* 1. Build the UI first: it decides where the viewport actually is. */
@@ -1252,34 +1495,23 @@ void app_frame(AppState *app)
     bool camera_free = !app->gizmo.dragging && app->drag_def < 0;
     viewcam_update(&app->cam, app->view_mode, app->viewport_hovered && camera_free, app->viewport);
 
-    /* 3. Advance the crankshaft. At n rpm it turns 6n degrees per second. */
-    double deg_per_sec = (double)app->rpm * 6.0;
-    app->swept_deg = 0.0;
-    if (app->sim_state == SIM_RUNNING) {
-        double dt = (double)GetFrameTime();
-        if (dt > 0.1) dt = 0.1;        /* never jump after a stall */
-        app->sim_time    += dt;
-        app->swept_deg    = deg_per_sec * dt;
-        app->crank_angle += app->swept_deg;
-    } else if (app->step_request) {
-        app->crank_angle += app->step_degrees;
-        if (deg_per_sec > 1e-6) app->sim_time += app->step_degrees / deg_per_sec;
-        app->step_request = false;
-    }
-    app->crank_angle = fmod(app->crank_angle, 720.0);
-    if (app->crank_angle < 0.0) app->crank_angle += 720.0;
+    app->rev_held = IsKeyDown(KEY_R) && !ui_wants_keyboard() &&
+                    !(IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                      IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER));
 
-    /* 3b. Work out what the user has built, then pose it. */
-    engine_build(&app->scene, &app->engine);
-    engine_apply_pose(&app->scene, &app->engine, app->crank_angle);
-    app_update_combustion(app);
-    app_update_thermal(app, GetFrameTime());
-    app_update_analysis(app);
-    app_update_loads(app);
-    app_update_overlay_colors(app);
-    app_update_flashes(app);
+    /* 3. Move the simulation on. */
+    app_tick(app, (double)GetFrameTime());
+
+    /* The pipe only hears cylinders that lit, and hears them less when they
+     * had little in them. */
+    bool heard = app->sim_state == SIM_RUNNING && app->combustion_ready && app->solution.fire.ignited;
+    app->exhaust.quiet = 0.0f;
+    if (app->speed_mode == SPEED_FREE) {
+        heard = heard && app->drive.since_fired_s < 0.4;
+        app->exhaust.quiet = (float)clampd(1.0 - app->solution.ve, 0.0, 0.75);
+    }
     exhaust_update(&app->exhaust, &app->engine, app->crank_angle, (double)app->rpm,
-                   app->sim_state == SIM_RUNNING && app->combustion_ready && app->cycle.ignited);
+                   heard);
 
     /* A rod that has already let go keeps tumbling in free flight instead
      * of being posed by the crank -- engine_apply_pose() above still tries

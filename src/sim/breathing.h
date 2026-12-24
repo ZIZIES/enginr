@@ -62,13 +62,20 @@ typedef struct BreathTrace {
     double t_k[CYCLE_SAMPLES];
 } BreathTrace;
 
-/* Remembers the last answer, because it only changes when the engine or its
- * speed does and most frames neither has. The caller owns it. */
-typedef struct BreathCache {
+/* Remembers recent answers. An engine that is idling or being revved keeps
+ * coming back to speeds it has just been at. The caller owns it. */
+#define BREATH_CACHE_SLOTS 24
+
+typedef struct BreathSlot {
     bool        valid;
     CycleInputs cyc;
     Airway      air;
     BreathTrace trace;
+} BreathSlot;
+
+typedef struct BreathCache {
+    BreathSlot slot[BREATH_CACHE_SLOTS];
+    int        next;            /* the one to overwrite, oldest first */
 } BreathCache;
 
 /* Solves the gas exchange together with the closed cycle, since each one

@@ -41,6 +41,7 @@ typedef struct ExhaustSynth {
     float    lp_state;      /* one-pole lowpass, stands in for muffler damping */
     float    master_volume; /* 0..1, user-facing */
     bool     muted;
+    float    quiet;         /* 0 = full cylinders, towards 1 = nearly shut throttle */
 } ExhaustSynth;
 
 /* Opens the audio device (harmless if something else already did) and

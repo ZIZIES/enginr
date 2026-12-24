@@ -128,7 +128,7 @@ void engine_solve(const EngineSpec *spec, double rpm, double friction_mult,
     if (out->weak_spark) { motored += firing; firing = 0; }
 
     BreathTrace dead_breath;
-    if (motored > 0) {
+    if (motored > 0 || spec->want_dead) {
         solve_sealed(spec, &ci, false, cache ? &cache->dead : NULL, &dead_breath, keep, &out->dead);
         if (!lit) out->breath = dead_breath;
         if (out->weak_spark)

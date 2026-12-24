@@ -120,7 +120,7 @@ static double exchange(Gas *a, double va, Gas *b, double vb, double area, double
 static double throttle_area_m2(double dia_mm, double open_deg)
 {
     double open = 1.0 - cos(clampd(open_deg, 0.0, 90.0) * ENGINR_PI / 180.0);
-    return pipe_area_m2(dia_mm) * clampd(open, 0.004, 0.92) * 0.85;
+    return pipe_area_m2(dia_mm) * clampd(open, 0.001, 0.92) * 0.85;
 }
 
 typedef struct Exchange {
@@ -130,6 +130,22 @@ typedef struct Exchange {
     double p_up, p_back;                /* after the filter, at the collector */
 } Exchange;
 
+/* The one hole that everything between the outside and the plenum adds up to. */
+static double inlet_hole_m2(const Airway *air)
+{
+    /* The throttle and a carburettor's venturi are two holes in a row. */
+    double hole = 0.0;
+    if (air->throttle_dia_mm > 0.0)
+        hole = throttle_area_m2(air->throttle_dia_mm, air->throttle_open_deg);
+    if (air->venturi_mm > 0.0) {
+        double v = pipe_area_m2(air->venturi_mm) * 0.85;
+        hole = (hole > 0.0) ? 1.0 / sqrt(1.0 / (hole * hole) + 1.0 / (v * v)) : v;
+    }
+    if (air->has_plenum > 0.5 && hole <= 0.0)
+        hole = pipe_area_m2(air->runner_dia_mm) * 3.0;      /* nothing fitted: an open flange */
+    return hole;
+}
+
 /* One full 720 degrees starting from exhaust valve opening. */
 static void run_cycle(Exchange *x, const CycleInputs *cyc, const Airway *air,
                       const double *v_cc, BreathTrace *out)
@@ -137,7 +153,7 @@ static void run_cycle(Exchange *x, const CycleInputs *cyc, const Airway *air,
     const double p_amb = cyc->p_intake_kpa * 1000.0, t_amb = cyc->t_intake_k;
     const double rpm = cyc->rpm;
     const double sec_per_deg = 1.0 / (6.0 * rpm);
-    const int    sub = clampi((int)ceil(sec_per_deg / 2.5e-5), 1, 40);
+    const int    sub = clampi((int)ceil(sec_per_deg / 4.0e-5), 1, 24);
     const double dt = sec_per_deg / sub;
 
     const double run_a  = pipe_area_m2(air->runner_dia_mm);
@@ -148,16 +164,8 @@ static void run_cycle(Exchange *x, const CycleInputs *cyc, const Airway *air,
     const double v_ex_port = prim_a * prim_l * 0.5 + 1e-5;
     const double v_plenum  = air->plenum_l * 1e-3 + run_a * run_l * 0.5;
 
-    /* The throttle and a carburettor's venturi are two holes in a row. */
-    double hole = 0.0;
-    if (air->throttle_dia_mm > 0.0)
-        hole = throttle_area_m2(air->throttle_dia_mm, air->throttle_open_deg);
-    if (air->venturi_mm > 0.0) {
-        double v = pipe_area_m2(air->venturi_mm) * 0.85;
-        hole = (hole > 0.0) ? 1.0 / sqrt(1.0 / (hole * hole) + 1.0 / (v * v)) : v;
-    }
-    const bool plenum = air->has_plenum > 0.5;
-    if (plenum && hole <= 0.0) hole = run_a * 3.0;      /* nothing fitted: an open flange */
+    const double hole = inlet_hole_m2(air);
+    const bool   plenum = air->has_plenum > 0.5;
 
     double run_loss = 1.4 + PIPE_FRICTION * run_l / (air->runner_dia_mm * 1e-3);
     if (!plenum && hole > 0.0) run_loss += (run_a / hole) * (run_a / hole);
@@ -301,10 +309,12 @@ void breathing_solve(const CycleInputs *cyc_in, const Airway *air, BreathCache *
     cyc.t_wall_k = floor(cyc.t_wall_k / 5.0 + 0.5) * 5.0;
     if (cyc.rpm < 50.0) cyc.rpm = 50.0;
 
-    if (cache && cache->valid && memcmp(&cache->cyc, &cyc, sizeof(cyc)) == 0 &&
-        memcmp(&cache->air, air, sizeof(*air)) == 0) {
-        memcpy(out, &cache->trace, sizeof(*out));
-        return;
+    for (int i = 0; cache && i < BREATH_CACHE_SLOTS; i++) {
+        const BreathSlot *sl = &cache->slot[i];
+        if (sl->valid && memcmp(&sl->cyc, &cyc, sizeof(cyc)) == 0 && memcmp(&sl->air, air, sizeof(*air)) == 0) {
+            memcpy(out, &sl->trace, sizeof(*out));
+            return;
+        }
     }
 
     memset(out, 0, sizeof(*out));
@@ -318,7 +328,21 @@ void breathing_solve(const CycleInputs *cyc_in, const Airway *air, BreathCache *
     cyc.ve = 0.85;
     cycle_run(&cyc, &cy);
     const double swept_m3 = cy.displacement_cc * 1e-6;
-    out->m_fresh_kg = 0.85 * p_amb * swept_m3 / (R_GAS * t_amb);
+    /* Start the plenum at the vacuum where what gets past the throttle
+     * balances what the engine swallows. Waiting for it to empty by itself
+     * takes many cycles. */
+    double p_start = p_amb;
+    if (air->has_plenum > 0.5) {
+        double hole    = inlet_hole_m2(air);
+        double swallow = 0.85 * fmax(air->in_share, 1.0) * swept_m3 * cyc.rpm / 120.0 / (R_GAS * t_amb);
+        double lo = 0.05 * p_amb, hi = p_amb;
+        for (int i = 0; i < 24; i++) {
+            p_start = 0.5 * (lo + hi);
+            if (orifice(hole, p_amb, t_amb, p_start) > swallow * p_start) lo = p_start;
+            else                                                          hi = p_start;
+        }
+    }
+    out->m_fresh_kg = 0.85 * p_start * swept_m3 / (R_GAS * t_amb);
     out->m_burnt_kg = 0.05 * out->m_fresh_kg;
     out->t_ivc_k    = 340.0;
 
@@ -327,8 +351,8 @@ void breathing_solve(const CycleInputs *cyc_in, const Airway *air, BreathCache *
     double run_a = pipe_area_m2(air->runner_dia_mm), prim_a = pipe_area_m2(air->primary_dia_mm);
     double v_port    = run_a * (air->runner_len_mm + HEAD_PORT_MM) * 0.5e-3 + 1e-5;
     double v_ex_port = prim_a * (air->primary_len_mm + HEAD_PORT_MM) * 0.5e-3 + 1e-5;
-    x.port    = (Gas){ p_amb * v_port / (R_GAS * t_amb), t_amb, 0.0 };
-    x.plenum  = (Gas){ p_amb * (air->plenum_l * 1e-3 + v_port - 1e-5) / (R_GAS * t_amb), t_amb, 0.0 };
+    x.port    = (Gas){ p_start * v_port / (R_GAS * t_amb), t_amb, 0.0 };
+    x.plenum  = (Gas){ p_start * (air->plenum_l * 1e-3 + v_port - 1e-5) / (R_GAS * t_amb), t_amb, 0.0 };
     x.ex_port = (Gas){ p_amb * v_ex_port / (R_GAS * 900.0), 900.0, 1.0 };
     x.p_up    = p_amb;
     x.p_back  = cyc.p_exhaust_kpa * 1000.0;
@@ -351,9 +375,11 @@ void breathing_solve(const CycleInputs *cyc_in, const Airway *air, BreathCache *
     if (cache) {
         cyc.breath = NULL;
         cyc.ve = cyc_in->ve;
-        memcpy(&cache->cyc, &cyc, sizeof(cyc));
-        memcpy(&cache->air, air, sizeof(*air));
-        memcpy(&cache->trace, out, sizeof(*out));
-        cache->valid = true;
+        BreathSlot *sl = &cache->slot[cache->next];
+        cache->next = (cache->next + 1) % BREATH_CACHE_SLOTS;
+        memcpy(&sl->cyc, &cyc, sizeof(cyc));
+        memcpy(&sl->air, air, sizeof(*air));
+        memcpy(&sl->trace, out, sizeof(*out));
+        sl->valid = true;
     }
 }

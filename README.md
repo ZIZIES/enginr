@@ -23,6 +23,9 @@ actually built.
 - **Weather:** temperature, altitude, humidity, sun, rain, snow and wind all feed the physics.
   They change air density, block temperature, friction and cold starting. Enough water down the
   intake will hydrolock it.
+- **Driving it:** hit start and the engine cranks, catches and idles by itself. Throttle, load and
+  flywheel inertia decide the speed, so it revs, bogs down and stalls. Turn the rev limiter off
+  and hold it flat out, and the valves float until a piston hits one.
 - **Analysis:** torque, power, BSFC, P-V diagram, dyno sweep, vibration, rod stress, and a check
   on whether the engine could really run. Over-rev it and a rod lets go. Run it without enough
   radiator and it overheats and seizes.
@@ -80,9 +83,11 @@ Ctrl is Cmd on macOS. Press F1 in the app for the full list.
 | Shift + click | Add to selection |
 | Ctrl+D / Del | Duplicate / delete |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| I | Start the engine / switch it off |
+| R (hold) | Floor the throttle |
 | Space | Run / pause |
 | . | Advance one step |
-| Ctrl+R | Reset the simulation, repairing a broken, flooded or seized engine |
+| Ctrl+R | Reset the simulation, repairing a broken, flooded, blown or seized engine |
 | Ctrl+S / Ctrl+O | Save / open project |
 
 ## Command line
@@ -118,6 +123,11 @@ inertia, so runner length and cam duration move the torque peak. Pressure waves 
 are not traced. Springs that are too weak let the valves float at high rpm, and a pump or
 injectors that are too small run the engine lean.
 
+The crank is a single spinning mass, pushed by the pressure in every cylinder about four thousand
+times a second and slowed by friction and load. The cycle itself is solved as if the speed were
+steady, so the plenum fills instantly when you open the throttle. The padlock in the toolbar holds
+the speed fixed instead, and `--rpm` does the same on the command line.
+
 Some parts are still only for show: belts, chains and gears, pushrods, hoses, the water pump and
 the oil system. All cylinders sit in one line: there are no V engines yet. Treat the numbers as
 realistic estimates, not as something to machine parts from.
@@ -126,7 +136,7 @@ realistic estimates, not as something to machine parts from.
 
 | Path | Contents |
 | --- | --- |
-| `src/sim/` | Physics: fitment, breathing, combustion, kinematics, thermal, balance, loads, dyno |
+| `src/sim/` | Physics: fitment, breathing, combustion, crank dynamics, kinematics, thermal, balance, loads, dyno |
 | `src/parts/` | Part catalogue and dimensions |
 | `src/scene/` | Placement, snapping, gizmo, camera |
 | `src/render/` | 3D drawing and overlays |

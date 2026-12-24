@@ -31,6 +31,7 @@ typedef struct CliOptions {
     const char *place;        /* comma separated part ids */
     const char *shot;
     int         shot_frames;
+    float       throttle, load_nm;
     double      angle;        /* < 0 means "leave at zero" */
     float       rpm;
     bool        run;
@@ -71,9 +72,11 @@ static void print_help(void)
 "  enginr                          open the workspace\n"
 "  enginr --preset <id>            start from a preset engine\n"
 "  enginr --place a,b,c            drop parts in, connecting each to the last\n"
-"  enginr --rpm <n>                crankshaft speed\n"
+"  enginr --rpm <n>                hold the crankshaft at this speed, at full throttle\n"
+"  enginr --throttle <0..1>        throttle to start with, when the speed is not held\n"
+"  enginr --load <Nm>              load on the crank, likewise\n"
 "  enginr --angle <deg>            hold the crank at a fixed angle\n"
-"  enginr --run                    start the simulation immediately\n"
+"  enginr --run                    start the engine immediately\n"
 "  enginr --report                 print the assembly and its numbers, no window\n"
 "  enginr --shot <file.png>        render a few frames to a PNG and exit\n"
 "  enginr --shot-frames <n>        how many frames to render first (default 20)\n"
@@ -118,6 +121,8 @@ static CliOptions parse_args(int argc, char **argv)
     o.shot_frames = 20;
     o.angle = -1.0;
     o.rpm = -1.0f;
+    o.throttle = -1.0f;
+    o.load_nm = -1.0f;
     o.lambda = -1.0f;
     o.advance = -1e9f;
     o.ambient_c = -1e9f;
@@ -140,6 +145,8 @@ static CliOptions parse_args(int argc, char **argv)
         else if (strcmp(a, "--angle") == 0 && i + 1 < argc)       o.angle = atof(argv[++i]);
         else if (strcmp(a, "--rpm") == 0 && i + 1 < argc)         o.rpm = (float)atof(argv[++i]);
         else if (strcmp(a, "--run") == 0)                         o.run = true;
+        else if (strcmp(a, "--throttle") == 0 && i + 1 < argc)    o.throttle = (float)atof(argv[++i]);
+        else if (strcmp(a, "--load") == 0 && i + 1 < argc)        o.load_nm = (float)atof(argv[++i]);
         else if (strcmp(a, "--report") == 0)                      o.report = true;
         else if (strcmp(a, "--selftest") == 0)                    o.selftest = true;
         else if (strcmp(a, "--fuel") == 0 && i + 1 < argc)        o.fuel = argv[++i];
@@ -549,8 +556,10 @@ int main(int argc, char **argv)
         app_frame_selection(&app);
     }
     apply_combustion_options(&app, &opt);
-    if (opt.rpm >= 0.0f) app.rpm = opt.rpm;
-    if (opt.run)         app_sim_run(&app);
+    if (opt.rpm >= 0.0f)      { app.speed_mode = SPEED_HELD; app.rpm = opt.rpm; }
+    if (opt.throttle >= 0.0f) app.throttle = clampf(opt.throttle, 0.0f, 1.0f);
+    if (opt.load_nm >= 0.0f)  app.load_nm = opt.load_nm;
+    if (opt.run)              app_sim_run(&app);
     if (opt.angle >= 0.0) {
         app.crank_angle = opt.angle;
         /* Hold the camera still so successive captures can be compared. */

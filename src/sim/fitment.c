@@ -142,6 +142,10 @@ static void read_intake(const Scene *s, int head, int cyl, int breathing, Airway
             a->throttle_open_deg = num(s, at, "opening");
         } else if (kind == 1) {
             a->venturi_mm    = num(s, at, "venturi");
+            if (a->throttle_dia_mm <= 0.0) {        /* it has a butterfly of its own */
+                a->throttle_dia_mm   = a->venturi_mm * 1.2;
+                a->throttle_open_deg = 90.0;
+            }
             fuel->venturi_mm = a->venturi_mm;
             fuel->jet_mm     = num(s, at, "jet");
         } else {

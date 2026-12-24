@@ -80,7 +80,7 @@ void exhaust_render(ExhaustSynth *ex, const EngineModel *em, double crank_angle_
     float rot_re  = cosf(turn) * decay, rot_im = sinf(turn) * decay;
 
     float want = ex->muted ? 0.0f
-               : clampf(0.30f + (float)(rpm / 9000.0) * 0.55f, 0.30f, 0.85f) * ex->master_volume;
+               : clampf(0.30f + (float)(rpm / 9000.0) * 0.55f, 0.30f, 0.85f) * ex->master_volume * (1.0f - 0.6f * ex->quiet);
 
     double rpm0 = ex->rpm;
     for (int i = 0; i < frames; i++) {

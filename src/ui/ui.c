@@ -308,11 +308,43 @@ static void draw_toolbar(AppState *app)
         igTextDisabled0("|");
         igSameLine(0.0f, 12.0f);
 
-        igTextDisabled0("RPM");
-        igSameLine(0.0f, 6.0f);
-        igSetNextItemWidth(190.0f);
-        igSliderFloat("##rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
-        if (igIsItemHovered(0)) igSetTooltip0("Crankshaft speed the animation and the readout use.");
+        bool held = app->speed_mode == SPEED_HELD;
+        if (tool_button(held ? ICON_FA_LOCK : ICON_FA_LOCK_OPEN,
+                        held ? "The speed is held for you, at full throttle. Click to let the engine run free."
+                             : "Running free. Click to hold it at a set speed instead, like a test bench.",
+                        true, held))
+            app_set_speed_mode(app, held ? SPEED_FREE : SPEED_HELD);
+        igSameLine(0.0f, 8.0f);
+        if (app->speed_mode == SPEED_HELD) {
+            igTextDisabled0("RPM");
+            igSameLine(0.0f, 6.0f);
+            igSetNextItemWidth(190.0f);
+            igSliderFloat("##rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+            if (igIsItemHovered(0)) igSetTooltip0("Speed to hold the crankshaft at.");
+        } else {
+            bool on = app->run != ENGINE_OFF;
+            if (tool_button(ICON_FA_POWER_OFF, on ? "Switch the engine off (I)" : "Start the engine (I)", true, on)) {
+                if (on) app_engine_stop(app); else app_engine_start(app);
+            }
+            igSameLine(0.0f, 8.0f);
+            igTextDisabled0("Throttle");
+            igSameLine(0.0f, 6.0f);
+            igSetNextItemWidth(110.0f);
+            float pct = app->throttle * 100.0f;
+            if (igSliderFloat("##throttle", &pct, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
+                app->throttle = pct * 0.01f;
+            if (igIsItemHovered(0)) igSetTooltip0("How far the pedal is down. Hold R to floor it.");
+            igSameLine(0.0f, 10.0f);
+            igTextDisabled0("Load");
+            igSameLine(0.0f, 6.0f);
+            igSetNextItemWidth(110.0f);
+            float most = (float)fmax(app->engine.displacement_cc * 0.15, 20.0);
+            igSliderFloat("##load", &app->load_nm, 0.0f, most, "%.0f Nm", ImGuiSliderFlags_AlwaysClamp);
+            if (igIsItemHovered(0)) igSetTooltip0("Torque the engine has to work against. Ask for more than it makes and it stalls.");
+            igSameLine(0.0f, 12.0f);
+            bool redline = app->limiter_on && app->rpm > app->limiter_rpm - 150.0f;
+            igTextColored(redline ? ivrgb(THEME_RED) : ivrgb(THEME_TEXT), "%5.0f rpm", app->rpm);
+        }
 
         igSameLine(0.0f, 12.0f);
         igTextDisabled("%.0f deg", app->crank_angle);
@@ -885,9 +917,24 @@ static void panel_sim_output(AppState *app)
                                         : app->sim_state == SIM_PAUSED  ? "paused" : "stopped");
                 igText("Crank angle  %.1f deg", app->crank_angle);
                 igText("Sim time     %.3f s", app->sim_time);
-                igSetNextItemWidth(150.0f);
-                igSliderFloat("rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
-                igSameLine(0.0f, 10.0f);
+                if (app->speed_mode == SPEED_HELD) {
+                    igSetNextItemWidth(150.0f);
+                    igSliderFloat("rpm", &app->rpm, 0.0f, 30000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                } else {
+                    igText("Engine       %s", app->run == ENGINE_CRANKING ? "cranking"
+                                            : app->run == ENGINE_ALIVE ? "running" : "off");
+                    igText("Speed        %.0f rpm", app->rpm);
+                    igText("Inertia      %.3f kg m2", drive_inertia(&app->scene, &app->engine));
+                    igSetNextItemWidth(120.0f);
+                    igSliderFloat("idle rpm", &app->idle_rpm, 400.0f, 2000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                    igCheckbox("##limiter_on", &app->limiter_on);
+                    if (igIsItemHovered(0)) igSetTooltip0("Cuts the spark past this speed. Without it nothing protects the engine.");
+                    igSameLine(0.0f, 6.0f);
+                    igBeginDisabled(!app->limiter_on);
+                    igSetNextItemWidth(92.0f);
+                    igSliderFloat("rev limit", &app->limiter_rpm, 2000.0f, 15000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                    igEndDisabled();
+                }
                 igSetNextItemWidth(120.0f);
                 igSliderFloat("step", &app->step_degrees, 0.5f, 90.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
                 double mass = 0.0;
@@ -1240,6 +1287,28 @@ static void panel_sim_output(AppState *app)
                     count++;
                 }
 
+                if (app->valve_dropped) {
+                    igTextColored(ivrgb(THEME_RED), "%s",
+                                  "Blown up: it revved past where the springs can shut the valves, and a piston "
+                                  "hit one. Reset the simulation to repair it, then turn the rev limiter on or "
+                                  "fit stiffer springs.");
+                    count++;
+                }
+                if (app->speed_mode == SPEED_FREE && app->engine.has_crank) {
+                    if (drive_find_on_crank(&app->scene, &app->engine, "flywheel") < 0) {
+                        igTextColored(ivrgb(THEME_YELLOW), "%s",
+                                      "No flywheel on the crank: the starter has no ring gear to turn, and there "
+                                      "is little momentum to carry the pistons over compression.");
+                        count++;
+                    }
+                    if (app->clutch_nm > 0.0 && app->load_nm > app->clutch_nm) {
+                        igTextColored(ivrgb(THEME_YELLOW), "The clutch slips: it can hold %.0f Nm and the load is "
+                                      "%.0f. Fit a bigger one, more plates or a stronger clamp.",
+                                      app->clutch_nm, app->load_nm);
+                        count++;
+                    }
+                }
+
                 if (app->hydrolocked) {
                     igTextColored(ivrgb(THEME_RED), "%s",
                                   "Hydrolocked: rain got into an exposed, unconnected intake opening and "
@@ -1327,6 +1396,10 @@ static void panel_help(AppState *app)
 
         igSeparatorText("Simulation");
         igBulletText("%s", "Space: run / pause");
+        igBulletText("%s", "I: start or switch off the engine   Hold R: floor the throttle");
+        igBulletText("%s", "Throttle, load and flywheel decide the speed. Load it past what it can pull "
+                           "and it stalls; rev it with the limiter off and the valves float until it blows");
+        igBulletText("%s", "The padlock holds the crank at a set rpm instead, like a test bench");
         igBulletText("%s", ".: advance a single step");
         igBulletText("%s", MOD "+R: reset back to the start of the cycle");
         igBulletText("%s", "The Environment panel's weather sliders feed real physics: power, block "
@@ -1335,9 +1408,9 @@ static void panel_help(AppState *app)
         igSeparatorText("Overlays and analysis");
         igBulletText("%s", "Inspector > Viewport: heat map / stress overlay, cutaway, exploded view");
         igBulletText("%s", "Simulation Output > Readout: vibration (balance) and validity (green/yellow/red)");
-        igBulletText("%s", "Over-revving or over-pressuring an engine lets a rod go -- Reset repairs it");
+        igBulletText("%s", "Over-stressing a rod breaks it -- Reset repairs it");
         igBulletText("%s", "Simulate > Dyno Sweep plots torque and power across an rpm range");
-        igBulletText("%s", "The speaker icon next to the rpm slider mutes the exhaust note");
+        igBulletText("%s", "The speaker icon in the toolbar mutes the exhaust note");
 
         igSeparatorText("Projects and export");
         igBulletText("%s", MOD "+N / " MOD "+O: new / open project");
