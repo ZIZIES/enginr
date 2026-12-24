@@ -191,6 +191,8 @@ typedef struct AppState {
     bool     drag_link_active;
     Vector3  drag_link_start_pos;   /* selection centre when the drag began   */
     bool     drag_broke_free;
+    bool     drag_snapped;          /* the last drag frame ended on a mount   */
+    Vector3  drag_snap_offset;      /* how far that snap moved the part       */
     PartLink drag_link_saved[SCENE_MAX_PARTS];  /* per part; parent_uid 0 = not ours */
 
     /* Dragging a part out of the library ------------------------------ */

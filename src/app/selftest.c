@@ -1509,6 +1509,58 @@ static void test_exhaust_180_vs_360_twin_rhythm_differs(void)
 
 /* -------------------------------------------------------------- case gen */
 
+static int find_part(const Scene *s, const char *id)
+{
+    for (int i = 0; i < s->count; i++)
+        if (strcmp(part_inst_def(&s->parts[i])->id, id) == 0) return i;
+    return -1;
+}
+
+/* The joints can all be intact and the engine still be nonsense to look at,
+ * so check where the parts actually ended up. */
+static void test_preset_layout(void)
+{
+    printf("presets: parts sit where they belong\n");
+    for (int k = 0; k < preset_count(); k++) {
+        const char *id = preset_at(k)->id;
+        Scene s;
+        scene_init(&s);
+        check(preset_build(&s, k), "%s builds for the layout test", id);
+
+        EngineModel em;
+        engine_build(&s, &em);
+        int block = find_part(&s, "cylinder_block");
+        int intake = find_part(&s, "intake_manifold"), header = find_part(&s, "exhaust_header");
+        int tank = find_part(&s, "fuel_tank"), rail = find_part(&s, "fuel_rail");
+        check(block >= 0 && intake >= 0 && header >= 0 && tank >= 0 && rail >= 0,
+              "%s has a block, intake, header, tank and rail", id);
+        if (block < 0 || intake < 0 || header < 0 || tank < 0 || rail < 0) continue;
+
+        float worst = 0.0f;
+        for (int c = 0; c < em.throw_count; c++) {
+            ResolvedMount bore;
+            if (em.cyl[c].piston_index < 0 || !part_inst_find_mount(&s.parts[block], 1, c, &bore)) {
+                worst = 1.0e6f;
+                continue;
+            }
+            worst = fmaxf(worst, fabsf(s.parts[em.cyl[c].piston_index].pos.x - bore.pos.x));
+        }
+        check(worst < 0.01f, "%s: every piston is under its own bore (worst %.2f cm off)", id, worst);
+
+        check((int)part_inst_param_by_key(&s.parts[intake], "runners", 0) == em.throw_count &&
+              (int)part_inst_param_by_key(&s.parts[header], "cyl", 0) == em.throw_count,
+              "%s: intake and header have one pipe per cylinder", id);
+        check(fabsf(s.parts[intake].pos.x - s.parts[block].pos.x) < 0.01f &&
+              fabsf(s.parts[header].pos.x - s.parts[block].pos.x) < 0.01f,
+              "%s: intake and header are centred on the block", id);
+
+        float tank_dist = Vector3Distance(s.parts[tank].pos, s.parts[block].pos);
+        check(tank_dist < 100.0f, "%s: fuel tank is within a metre of the block (%.0f cm)", id, tank_dist);
+        BoundingBox rb = part_inst_bounds(&s.parts[rail]), ib = part_inst_bounds(&s.parts[intake]);
+        check(rb.max.z < ib.min.z, "%s: fuel rail clears the intake", id);
+    }
+}
+
 static void test_case_gen_on_preset(void)
 {
     printf("case gen: sizes a shell around a preset engine\n");
@@ -1742,6 +1794,44 @@ static void test_dragging_a_multi_selection_moves_it_as_one(void)
           "the joint inside the selection is still connected");
     check(app.scene.parts[rod].link.parent_uid == 0,
           "the joint that crossed out of the selection let go");
+}
+
+/* Pulling a piston straight up runs it past the block's bore mount. It
+ * should catch there, then let go again as the drag carries on, however
+ * slowly the mouse moves. */
+static void test_slow_drag_passes_through_a_mount(void)
+{
+    printf("drag: a slow drag catches a mount on the way past, then leaves it\n");
+    Scene s;
+    scene_init(&s);
+    check(preset_build(&s, preset_index("single")), "single preset builds for the slow drag test");
+    EngineModel em;
+    engine_build(&s, &em);
+    int piston = em.cyl[0].piston_index;
+    check(piston >= 0, "sanity: the single has a piston fitted");
+    if (piston < 0) return;
+
+    AppState app;
+    memset(&app, 0, sizeof(app));
+    app.scene = s;
+    scene_select_only(&app.scene, piston);
+
+    Vector3 start = app.scene.parts[piston].pos;
+    bool caught = false;
+    app_drag_joint_update(&app, DRAG_BEGIN);
+    for (int i = 0; i < 300; i++) {
+        app.scene.parts[piston].pos.y += 0.05f;
+        app_drag_joint_update(&app, DRAG_MOVE);
+        scene_resolve_links(&app.scene);      /* the real frame loop does this too */
+        if (app.scene.parts[piston].link.parent_uid == app.scene.parts[em.block_index].uid) caught = true;
+    }
+    app_drag_joint_update(&app, DRAG_END);
+
+    check(caught, "the piston caught the block's bore on the way up");
+    check(app.scene.parts[piston].link.parent_uid == 0, "and let go of it again");
+    Vector3 want = { start.x, start.y + 15.0f, start.z };
+    check(Vector3Distance(app.scene.parts[piston].pos, want) < 0.05f,
+          "and it ended up exactly where the pointer took it");
 }
 
 static void test_dragging_a_loose_part_still_snaps(void)
@@ -1986,11 +2076,13 @@ int selftest_run(void)
     test_failure_triggers_on_overrev();
     test_exhaust_fires_each_cylinder_once_per_cycle();
     test_exhaust_180_vs_360_twin_rhythm_differs();
+    test_preset_layout();
     test_case_gen_on_preset();
     test_case_gen_on_hand_built_engine();
     test_dragging_a_jointed_part_can_pull_it_off();
     test_a_small_nudge_leaves_the_joint_alone();
     test_dragging_a_multi_selection_moves_it_as_one();
+    test_slow_drag_passes_through_a_mount();
     test_dragging_a_loose_part_still_snaps();
     test_scad_generate_writes_valid_source();
     test_csv_export_writes_plausible_rows();

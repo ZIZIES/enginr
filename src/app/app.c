@@ -927,6 +927,7 @@ void app_drag_joint_update(AppState *app, DragPhase phase)
         }
         app->drag_link_active = false;
         app->drag_broke_free  = false;
+        app->drag_snapped     = false;
         memset(app->drag_link_saved, 0, sizeof(app->drag_link_saved));
         return;
     }
@@ -934,6 +935,7 @@ void app_drag_joint_update(AppState *app, DragPhase phase)
     if (phase == DRAG_BEGIN) {
         memset(app->drag_link_saved, 0, sizeof(app->drag_link_saved));
         app->drag_link_active    = true;
+        app->drag_snapped        = false;
         app->drag_link_start_pos = scene_selection_centre(s);
 
         int held = 0;
@@ -948,6 +950,16 @@ void app_drag_joint_update(AppState *app, DragPhase phase)
          * nothing to break out of: snap freely from the first frame, the
          * way a loose part always has. */
         app->drag_broke_free = (held == 0);
+    }
+
+    /* The handles add each frame's mouse movement to wherever the part is
+     * now. Take back last frame's snap first, so that movement adds up from
+     * where the pointer is holding the part. Starting from the mount every
+     * frame, a slow drag would never build up enough to leave it. */
+    if (app->drag_snapped && s->active >= 0) {
+        s->parts[s->active].pos = Vector3Subtract(s->parts[s->active].pos, app->drag_snap_offset);
+        scene_unlink(s, s->active);
+        app->drag_snapped = false;
     }
 
     if (!app->drag_broke_free &&
@@ -971,6 +983,8 @@ void app_drag_joint_update(AppState *app, DragPhase phase)
     if (sr.found && (app->drag_broke_free || !snap_is_the_old_joint(app, a, &sr))) {
         p->pos = Vector3Add(p->pos, sr.offset);
         scene_link(s, a, &sr);
+        app->drag_snapped     = true;
+        app->drag_snap_offset = sr.offset;
         app->snap = sr;
         app->snap_valid = true;
     }

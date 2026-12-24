@@ -163,8 +163,20 @@ static void tune_injector(PartInstance *p)
     float cc = (float)(ENGINR_PI * (g_spec.bore * 0.05) * (g_spec.bore * 0.05) * (g_spec.stroke * 0.1));
     set_param(p, "flow", cc * 3.0f);
 }
+static void tune_intake(PartInstance *p)
+{
+    set_param(p, "runners", (float)g_spec.cylinders);
+    set_param(p, "spacing", g_spec.spacing);
+}
+static void tune_header(PartInstance *p)
+{
+    set_param(p, "cyl", (float)g_spec.cylinders);
+    set_param(p, "spacing", g_spec.spacing);
+}
 static void tune_fuel_rail(PartInstance *p)
 {
+    /* Long enough to reach past the outermost injectors. */
+    set_param(p, "length", g_spec.spacing * (float)(g_spec.cylinders - 1) + 60.0f);
     set_param(p, "inj", (float)g_spec.cylinders);
     set_param(p, "spacing", g_spec.spacing);
 }
@@ -203,8 +215,8 @@ static bool build_from_spec(Scene *s, const Spec *spec, const char *name)
             attach(s, "intake_valve", head, MOUNT_VALVE_SEAT, true, c, NULL);
         }
         attach(s, "camshaft", head, MOUNT_CAM_JOURNAL, true, 0, tune_cam);
-        attach(s, "intake_manifold", head, MOUNT_INTAKE_PORT, true, 0, NULL);
-        attach(s, "exhaust_header", head, MOUNT_EXHAUST_PORT, true, 0, NULL);
+        attach(s, "intake_manifold", head, MOUNT_INTAKE_PORT, true, 0, tune_intake);
+        attach(s, "exhaust_header", head, MOUNT_EXHAUST_PORT, true, 0, tune_header);
     }
 
     attach(s, "oil_pan", block, MOUNT_PAN_RAIL, true, 0, tune_pan);
@@ -214,17 +226,25 @@ static bool build_from_spec(Scene *s, const Spec *spec, const char *name)
     /* Fuel supply. Nothing in the catalogue offers a socket for an
      * injector's spray tip to snap into the manifold (that mount does not
      * exist yet), so this chain is fully jointed to itself -- tank to pump
-     * to rail to each injector -- and placed alongside the block rather
-     * than physically mated to the intake tract. It is still a real,
+     * to rail to each injector -- and placed just behind the intake rather
+     * than physically mated to it. It is still a real,
      * present, connected fuel system, which is what the validity checker
      * and the parts list actually care about. */
-    float bench_x = g_spec.spacing * (float)g_spec.cylinders * 0.5f + 220.0f;
-    int tank = scene_add(s, part_def_index("fuel_tank"), (Vector3){ bench_x, 8.0f, 0.0f });
+    BoundingBox engine_box = scene_bounds(s);
+    int tank = scene_add(s, part_def_index("fuel_tank"), (Vector3){ 0, 10.0f, 0 });
     int pump = attach(s, "fuel_pump", tank, MOUNT_FLUID_PORT, true, 0, NULL);
     int rail = (pump >= 0) ? attach(s, "fuel_rail", pump, MOUNT_FLUID_PORT, true, 0, tune_fuel_rail) : -1;
     if (rail >= 0) {
         for (int c = 0; c < g_spec.cylinders; c++)
             attach(s, "injector", rail, MOUNT_FLUID_PORT, true, c, tune_injector);
+
+        /* The rail is the end of the chain nearest the engine, so line that
+         * up with the bores and leave a small gap behind the intake. Only
+         * the tank moves; scene_resolve_links() below brings the rest. */
+        const float gap_cm = 5.0f;
+        BoundingBox rail_box = part_inst_bounds(&s->parts[rail]);
+        s->parts[tank].pos.x -= s->parts[rail].pos.x;
+        s->parts[tank].pos.z += engine_box.min.z - gap_cm - rail_box.max.z;
     }
 
     scene_resolve_links(s);

@@ -405,8 +405,11 @@ static PartDef PART_TABLE[] = {
         P_END
     },
     .mounts = {
+        /* The end main, not the middle of the block: the crank plugs in by
+         * the end of its shaft, so this has to be the same expression as the
+         * crankshaft's "Main journal" for the throws to land under the bores. */
         { .name = "Main bearing", .type = MOUNT_CRANK_MAIN, .socket = true,
-          .pos = { EC(0), EC(0), EC(0) }, .dir = { 0, -1, 0 }, .repeat = R_ONCE },
+          .pos = { EKPP(-40, 2, 1, -0.5), EC(0), EC(0) }, .dir = { 0, -1, 0 }, .repeat = R_ONCE },
         { .name = "Bore %d", .type = MOUNT_BORE, .socket = true,
           .pos = { EC(0), EP(3, 1), EC(0) }, .dir = { 0, 1, 0 },
           .repeat = { 1, { EP(2, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
@@ -909,7 +912,7 @@ static PartDef PART_TABLE[] = {
     },
     .prims = {
         { .kind = PRIM_CYL, .pos = { EC(0), EP(1, 0.28), EP(1, -0.5) },
-          .size = { EP(2, 0.5), EP(1, 1), EC(0) }, .rot = { 55, 0, 0 }, .color = 0xAEB4BC,
+          .size = { EP(2, 0.5), EP(1, 1), EC(0) }, .rot = { -55, 0, 0 }, .color = 0xAEB4BC,
           .repeat = { 0, { EP(4, 1), EC(0), EC(0) }, PHASE_NONE, -1, { 1, 0, 0 }, true } },
         { .kind = PRIM_BOX, .pos = { EC(0), EP(1, 0.55), EP(1, -0.72) },
           .size = { EKPP(60, 4, 0, 1.0), EP(2, 1.4), EP(2, 1.6) }, .rot = { 0, 0, 0 }, .color = 0x9EA4AC, .repeat = R_ONCE },
