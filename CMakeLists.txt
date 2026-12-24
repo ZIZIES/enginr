@@ -14,6 +14,8 @@ endif()
 # ---------------------------------------------------------------------------
 # Dependencies
 # ---------------------------------------------------------------------------
+# tools/fetch-deps.sh builds raylib here when the system does not have it.
+list(APPEND CMAKE_PREFIX_PATH ${CMAKE_CURRENT_SOURCE_DIR}/vendor/raylib-install)
 find_package(raylib REQUIRED)
 
 set(VENDOR ${CMAKE_CURRENT_SOURCE_DIR}/vendor)

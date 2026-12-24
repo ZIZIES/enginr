@@ -821,7 +821,7 @@ static void draw_pv_diagram(const CycleResult *cy, double crank_angle, float hei
     for (int i = 0; i < 720; i++) {
         ImVec2 a = iv2(PV_X(cy->v[i]),     PV_Y(cy->p[i]));
         ImVec2 b = iv2(PV_X(cy->v[i + 1]), PV_Y(cy->p[i + 1]));
-        ImDrawList_AddLine(dl, a, b, loop_col, 1.5f);
+        ImDrawList_AddLine(dl, a, b, loop_col, 1.5f, 0);
     }
 
     /* Current state point, interpolated between the two nearest samples. */
